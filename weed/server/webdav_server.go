@@ -46,12 +46,16 @@ type WebDavOption struct {
 	CacheSizeMB    int64
 	MaxMB          int
 	BasicAuth      *security.BasicAuth
+	// UserStore, when set, gives each user their own credentials, HomeDir and
+	// Permissions (the SFTP users.json format) and supersedes BasicAuth.
+	UserStore WebDavUserStore
 }
 
 type WebDavServer struct {
 	option         *WebDavOption
 	grpcDialOption grpc.DialOption
 	Handler        http.Handler
+	users          *webDavUserHandler
 }
 
 func max(x, y int64) int64 {
@@ -74,26 +78,49 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 		fs = NewWrappedFs(fs, path.Clean(option.FilerRootPath))
 	}
 
-	var handler http.Handler = listedEntriesHandler{
-		next: copyMoveGuardHandler{
-			fs: fs,
-			next: &webdav.Handler{
-				FileSystem: fs,
-				LockSystem: webdav.NewMemLS(),
-			},
-		},
-	}
-	if option.BasicAuth != nil {
-		handler = basicAuthHandler{auth: option.BasicAuth, next: handler}
+	var handler http.Handler
+	var users *webDavUserHandler
+	if option.UserStore != nil {
+		// per-user accounts, homes and permissions; supersedes BasicAuth
+		users = newWebDavUserHandler(fs, option.UserStore, newWebDavHandler)
+		handler = users
+	} else {
+		handler = newWebDavHandler(fs, webdav.NewMemLS())
+		if option.BasicAuth != nil {
+			handler = basicAuthHandler{auth: option.BasicAuth, next: handler}
+		}
 	}
 
 	ws = &WebDavServer{
 		option:         option,
 		grpcDialOption: security.LoadClientTLS(util.GetViper(), "grpc.filer"),
 		Handler:        handler,
+		users:          users,
 	}
 
 	return ws, nil
+}
+
+// newWebDavHandler builds the WebDAV protocol handler for one view of the
+// filer. With a user store it is built per request around that user's view.
+func newWebDavHandler(fs webdav.FileSystem, ls webdav.LockSystem) http.Handler {
+	return listedEntriesHandler{
+		next: copyMoveGuardHandler{
+			fs: fs,
+			next: &webdav.Handler{
+				FileSystem: fs,
+				LockSystem: ls,
+			},
+		},
+	}
+}
+
+// ReloadUsers reloads the user store and drops cached credentials. It is a
+// no-op when the server was started without a user store.
+func (ws *WebDavServer) ReloadUsers() {
+	if ws.users != nil {
+		ws.users.Reload()
+	}
 }
 
 type basicAuthHandler struct {

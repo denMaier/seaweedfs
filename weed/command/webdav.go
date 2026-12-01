@@ -17,7 +17,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
+	sftpuser "github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 )
 
 var (
@@ -38,6 +40,7 @@ type WebDavOption struct {
 	cacheSizeMB    *int64
 	maxMB          *int
 	idleTimeout    *int
+	userStoreFile  *string
 	// shutdownCtx, when non-nil, tells startWebDav to gracefully shut down the
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
@@ -59,12 +62,20 @@ func init() {
 	webDavStandaloneOptions.maxMB = cmdWebDav.Flag.Int("maxMB", 4, "split files larger than the limit")
 	webDavStandaloneOptions.filerRootPath = cmdWebDav.Flag.String("filer.path", "/", "use this remote path from filer server")
 	webDavStandaloneOptions.idleTimeout = cmdWebDav.Flag.Int("idleTimeout", 10, "connection idle seconds")
+	webDavStandaloneOptions.userStoreFile = cmdWebDav.Flag.String("userStoreFile", "", webDavUserStoreFileHelp)
 }
+
+const webDavUserStoreFileHelp = "path to JSON file of users, home directories and permissions (same format as sftp -userStoreFile); replaces [webdav.basic_auth]; reloaded on SIGHUP"
 
 var cmdWebDav = &Command{
 	UsageLine: "webdav -port=7333 -filer=<ip:port>",
 	Short:     "start a webdav server that is backed by a filer",
 	Long: `start a webdav server that is backed by a filer.
+
+	With -userStoreFile, each user logs in with their own password and sees
+	only their HomeDir, with the Permissions from the file enforced. The file
+	uses the same format as "weed sftp -userStoreFile", so one file can serve
+	both. Passwords may be bcrypt hashes (htpasswd -nbB user pass).
 
 `,
 }
@@ -87,6 +98,23 @@ func (wo *WebDavOption) resolvePaths() {
 	*wo.cacheDir = util.ResolvePath(*wo.cacheDir)
 	*wo.tlsCertificate = util.ResolvePath(*wo.tlsCertificate)
 	*wo.tlsPrivateKey = util.ResolvePath(*wo.tlsPrivateKey)
+	if wo.userStoreFile != nil {
+		*wo.userStoreFile = util.ResolvePath(*wo.userStoreFile)
+	}
+}
+
+// userStorePath returns the -userStoreFile flag, "" when unset or absent
+// (embedded WebDAV servers that do not define the flag).
+func (wo *WebDavOption) userStorePath() string {
+	if wo.userStoreFile == nil {
+		return ""
+	}
+	return *wo.userStoreFile
+}
+
+// hasAuth reports whether this WebDAV server will authenticate clients.
+func (wo *WebDavOption) hasAuth() bool {
+	return webDavBasicAuth() != nil || wo.userStorePath() != ""
 }
 
 func (wo *WebDavOption) startWebDav() bool {
@@ -94,7 +122,22 @@ func (wo *WebDavOption) startWebDav() bool {
 	util.SetOutboundLocalIP(*wo.ipBind)
 
 	basicAuth := webDavBasicAuth()
-	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
+	var userStore *sftpuser.FileStore
+	if storePath := wo.userStorePath(); storePath != "" {
+		// NewFileStore would create a missing file; a typo should not start
+		// a server nobody can log in to
+		if _, err := os.Stat(storePath); err != nil {
+			glog.Fatalf("WebDAV user store: %v", err)
+		}
+		var err error
+		if userStore, err = sftpuser.NewFileStore(storePath); err != nil {
+			glog.Fatalf("WebDAV user store %s: %v", storePath, err)
+		}
+		if basicAuth != nil {
+			glog.Warningf("WebDAV: -userStoreFile is set, ignoring [webdav.basic_auth]")
+		}
+		glog.V(0).Infof("WebDAV: per-user authentication from %s", storePath)
+	} else if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
 		glog.Warningf("WebDAV has no authentication: anyone who can reach %s:%d can read, write and delete under %s. Set [webdav.basic_auth] in security.toml.", *wo.ipBind, *wo.port, *wo.filerRootPath)
 	}
 
@@ -151,9 +194,13 @@ func (wo *WebDavOption) startWebDav() bool {
 		CacheSizeMB:    *wo.cacheSizeMB,
 		MaxMB:          *wo.maxMB,
 		BasicAuth:      basicAuth,
+		UserStore:      webDavUserStore(userStore),
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)
+	}
+	if userStore != nil {
+		grace.OnReload(ws.ReloadUsers)
 	}
 
 	httpS := newHttpServer(ws.Handler, nil)
@@ -200,4 +247,13 @@ func (wo *WebDavOption) startWebDav() bool {
 func webDavBasicAuth() *security.BasicAuth {
 	v := util.GetViper()
 	return security.NewBasicAuth(v.GetString("webdav.basic_auth.user"), v.GetString("webdav.basic_auth.password"))
+}
+
+// webDavUserStore avoids handing the server a typed nil pointer, which would
+// be a non-nil interface and switch per-user authentication on.
+func webDavUserStore(s *sftpuser.FileStore) weed_server.WebDavUserStore {
+	if s == nil {
+		return nil
+	}
+	return s
 }

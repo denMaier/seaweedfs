@@ -597,6 +597,7 @@ func initMiniWebDAVFlags() {
 	miniWebDavOptions.maxMB = cmdMini.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	miniWebDavOptions.filerRootPath = cmdMini.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	miniWebDavOptions.idleTimeout = cmdMini.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
+	miniWebDavOptions.userStoreFile = cmdMini.Flag.String("webdav.userStoreFile", "", webDavUserStoreFileHelp)
 	miniWebDavAllowInsecureBind = cmdMini.Flag.Bool("webdav.allowInsecureBind", true, "INSECURE: allow WebDAV without [webdav.basic_auth] to bind to -ip.bind; set to false to keep it on loopback")
 }
 
@@ -1948,10 +1949,11 @@ func miniAdminBindIP(requestedIP string, passwordConfigured, mtlsConfigured, all
 	return "127.0.0.1"
 }
 
-// miniWebDavBindIP keeps WebDAV on loopback unless [webdav.basic_auth] or
+// miniWebDavBindIP keeps WebDAV on loopback unless it authenticates
+// ([webdav.basic_auth] or -webdav.userStoreFile) or
 // -webdav.allowInsecureBind (the default) permits the requested address.
 func miniWebDavBindIP(requestedIP string) string {
-	return miniAdminBindIP(requestedIP, webDavBasicAuth() != nil, false, *miniWebDavAllowInsecureBind)
+	return miniAdminBindIP(requestedIP, miniWebDavOptions.hasAuth(), false, *miniWebDavAllowInsecureBind)
 }
 
 func miniAdminEffectiveBindIP(requestedIP string) string {
