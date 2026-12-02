@@ -76,8 +76,9 @@ var cmdWebDav = &Command{
 	only their HomeDir, with the Permissions from the file enforced. The file
 	uses the same format as "weed sftp -userStoreFile", so one file can serve
 	both: HomeDir and Permissions are absolute filer paths. With -filer.path,
-	a user whose HomeDir is outside it is refused. Only the user named "root"
-	bypasses Permissions; unlike SFTP, Uid 0 alone does not.
+	a user without HomeDir starts there and one whose HomeDir is outside it
+	is refused. Only the user named "root" bypasses Permissions; unlike
+	SFTP, Uid 0 alone does not.
 
 `,
 }

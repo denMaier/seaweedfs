@@ -446,7 +446,8 @@ func TestWebDavUserReloadDuringValidation(t *testing.T) {
 }
 
 // HomeDir and Permissions are absolute filer paths, as for SFTP, whatever
-// -filer.path is; a home outside -filer.path is refused.
+// -filer.path is; a home outside -filer.path is refused, and no HomeDir
+// means -filer.path itself.
 func TestWebDavUserAbsolutePathsUnderFilerPath(t *testing.T) {
 	f := newWebDavUserFixtureAt(t, "/srv", []*user.User{
 		{Username: "alice", Password: "a", HomeDir: "/srv/alice", Uid: 1000, Permissions: map[string][]string{
@@ -463,7 +464,10 @@ func TestWebDavUserAbsolutePathsUnderFilerPath(t *testing.T) {
 	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/ro", "", nil)
 	f.expect(http.StatusForbidden, "alice", "a", http.MethodPut, "/ro/x.txt", "x", nil)
 	f.expect(http.StatusForbidden, "out", "o", "PROPFIND", "/", "", map[string]string{"Depth": "0"})
-	f.expect(http.StatusForbidden, "root", "r", "PROPFIND", "/", "", map[string]string{"Depth": "0"})
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/top.txt", "t", nil)
+	if !f.exists("srv/top.txt") {
+		t.Fatal("a user without HomeDir does not start at -filer.path")
+	}
 	if f.exists("elsewhere") {
 		t.Fatal("home outside -filer.path was created")
 	}
@@ -652,4 +656,99 @@ func TestWebDavUserOverwriteNeedsDelete(t *testing.T) {
 	// a new destination needs only write
 	f.expect(http.StatusCreated, "a", "a", "COPY", "/src.txt", "",
 		map[string]string{"Destination": f.server.URL + "/new.txt"})
+}
+
+// A MOVE must not carry an entry to where the user's Permissions grant more
+// than where it was, as SFTP refuses too.
+func TestWebDavUserMoveKeepsAcl(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":       {user.PermList},
+			"/home/a/inbox": {user.PermWrite, user.PermDelete},
+			"/home/a/pub":   {user.PermRead, user.PermWrite},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/inbox", "/home/a/pub"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/inbox/secret.txt", "s", nil)
+	f.expect(http.StatusForbidden, "a", "a", "MOVE", "/inbox/secret.txt", "",
+		map[string]string{"Destination": f.server.URL + "/pub/secret.txt"})
+	if f.exists("home/a/pub/secret.txt") {
+		t.Fatal("secret.txt moved into a readable folder")
+	}
+}
+
+// flakyStatFS fails the first Stat of one name with a lookup error.
+type flakyStatFS struct {
+	webdav.FileSystem
+	name   string
+	failed *atomic.Bool
+}
+
+func (f flakyStatFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if name == f.name && f.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("filer unavailable")
+	}
+	return f.FileSystem.Stat(ctx, name)
+}
+
+// A lookup error is not proof that a COPY source is a file: the folder
+// check fails closed rather than letting x/net remove the destination.
+func TestWebDavUserCopyFolderCheckFailsClosed(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a": {user.PermRead, user.PermWrite, user.PermDelete, user.PermList},
+		}},
+	})
+	for _, dir := range []string{"home/a/photos", "home/a/backup"} {
+		if err := os.MkdirAll(filepath.Join(f.root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "home/a/backup/keep.jpg"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.handler.root = flakyStatFS{FileSystem: f.handler.root, name: "/home/a/photos", failed: new(atomic.Bool)}
+	if resp := f.do("a", "a", "COPY", "/photos", "", map[string]string{"Destination": f.server.URL + "/backup"}); resp.StatusCode < 400 {
+		t.Fatalf("COPY answered %d", resp.StatusCode)
+	}
+	if !f.exists("home/a/backup/keep.jpg") {
+		t.Fatal("COPY removed the destination after a failed lookup")
+	}
+}
+
+// Without delete on an absent target, the rename must not replace one that
+// appears meanwhile; a failed lookup of the target refuses the rename.
+func TestPermissionFsRenameWithoutDeleteOnTarget(t *testing.T) {
+	ctx := t.Context()
+	mem := webdav.NewMemFS()
+	for _, dir := range []string{"/src", "/out"} {
+		if err := mem.Mkdir(ctx, dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := &user.User{Username: "u", Uid: 1000, Permissions: map[string][]string{
+		"/src": {user.PermAll},
+		"/out": {user.PermWrite},
+	}}
+	var calls []string
+	inner := noReplaceRecorderFS{FileSystem: mem, calls: &calls}
+	fs := permissionFs{FileSystem: inner, user: u, home: "/"}
+	if err := fs.Rename(ctx, "/src", "/out/src"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("rename onto a target without delete was not no-replace: %v", calls)
+	}
+
+	if err := mem.Mkdir(ctx, "/src2", 0755); err != nil {
+		t.Fatal(err)
+	}
+	u.Permissions["/src2"] = []string{user.PermAll}
+	fs.FileSystem = flakyStatFS{FileSystem: inner, name: "/out/src2", failed: new(atomic.Bool)}
+	if err := fs.Rename(ctx, "/src2", "/out/src2"); err == nil {
+		t.Fatal("rename went ahead after the target lookup failed")
+	}
 }

@@ -72,7 +72,7 @@ func newWebDavUserHandler(root webdav.FileSystem, confine string, store WebDavUs
 		lockKey:     lockKey,
 		credentials: make(map[[sha256.Size]byte]time.Time),
 	}
-	h.warnUid0()
+	h.checkUsers()
 	return h
 }
 
@@ -83,8 +83,9 @@ func isWebDavSuperuser(u *user.User) bool {
 	return u.Username == "root"
 }
 
-// warnUid0 logs the users SFTP treats as superusers but WebDAV does not.
-func (h *webDavUserHandler) warnUid0() {
+// checkUsers logs, once per load, users SFTP treats as superusers but WebDAV
+// does not, and users whose home lies outside -filer.path.
+func (h *webDavUserHandler) checkUsers() {
 	lister, ok := h.store.(interface{ ListUsers() ([]string, error) })
 	if !ok {
 		return
@@ -93,15 +94,26 @@ func (h *webDavUserHandler) warnUid0() {
 	if err != nil {
 		return
 	}
-	var uid0 []string
+	var uid0, outside []string
 	for _, name := range names {
-		if u, err := h.store.GetUser(name); err == nil && u.Uid == 0 && !isWebDavSuperuser(u) {
+		u, err := h.store.GetUser(name)
+		if err != nil {
+			continue
+		}
+		if u.Uid == 0 && !isWebDavSuperuser(u) {
 			uid0 = append(uid0, name)
+		}
+		if !user.PathWithin(h.confine, h.userHome(u)) {
+			outside = append(outside, name)
 		}
 	}
 	if len(uid0) > 0 {
 		glog.Warningf("webdav: %d user(s) with Uid 0 (or none set) get their Permissions enforced, though SFTP treats them as superusers: %s",
 			len(uid0), strings.Join(uid0, ", "))
+	}
+	if len(outside) > 0 {
+		glog.Warningf("webdav: %d user(s) have a HomeDir outside -filer.path %s and are refused: %s",
+			len(outside), h.confine, strings.Join(outside, ", "))
 	}
 }
 
@@ -120,7 +132,7 @@ func (h *webDavUserHandler) Reload() {
 	h.generation++
 	h.mu.Unlock()
 	h.homes.Clear()
-	h.warnUid0()
+	h.checkUsers()
 }
 
 func (h *webDavUserHandler) authenticate(username, password string) bool {
@@ -172,9 +184,9 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	home := userHome(u)
+	home := h.userHome(u)
 	if !user.PathWithin(h.confine, home) {
-		glog.Warningf("webdav: user %s has home %s outside -filer.path %s", username, home, h.confine)
+		glog.V(1).Infof("webdav: user %s has home %s outside -filer.path %s", username, home, h.confine)
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
@@ -207,10 +219,10 @@ func challenge(w http.ResponseWriter) {
 	http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 }
 
-// userHome returns the user's cleaned HomeDir, "/" when unset.
-func userHome(u *user.User) string {
+// userHome returns the user's cleaned HomeDir, -filer.path when unset.
+func (h *webDavUserHandler) userHome(u *user.User) string {
 	if u.HomeDir == "" {
-		return "/"
+		return h.confine
 	}
 	return path.Clean("/" + u.HomeDir)
 }
@@ -290,17 +302,24 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 			return false
 		}
 		// replacing an existing destination removes it
-		if r.Header.Get("Overwrite") != "F" {
-			if _, err := h.root.Stat(r.Context(), dstPath); err == nil &&
-				!(u.HasPermission(dstPath, user.PermDelete, false) && subtreeGrants(u, dstPath, user.PermDelete)) {
+		if r.Header.Get("Overwrite") != "F" && !(u.HasPermission(dstPath, user.PermDelete, false) && subtreeGrants(u, dstPath, user.PermDelete)) {
+			if _, err := h.root.Stat(r.Context(), dstPath); !errors.Is(err, os.ErrNotExist) {
 				return false
 			}
 		}
 		// copying a folder creates folders, and x/net removes an existing
 		// destination before it finds out it may not
 		if r.Method == "COPY" {
-			if fi, err := h.root.Stat(r.Context(), target); err == nil && fi.IsDir() {
-				return u.HasPermission(path.Dir(dstPath), user.PermMkdir, true) &&
+			fi, err := h.root.Stat(r.Context(), target)
+			if err != nil {
+				return errors.Is(err, os.ErrNotExist) // missing: the handler's 404
+			}
+			if fi.IsDir() {
+				if !u.HasPermission(path.Dir(dstPath), user.PermMkdir, true) {
+					return false
+				}
+				// subfolders are created inside the copy
+				return r.Header.Get("Depth") == "0" ||
 					u.HasPermission(dstPath, user.PermMkdir, true) && subtreeGrants(u, dstPath, user.PermMkdir)
 			}
 		}
@@ -402,38 +421,98 @@ func (p permissionFs) RemoveAll(ctx context.Context, name string) error {
 	return p.FileSystem.RemoveAll(ctx, name)
 }
 
-func (p permissionFs) renameAllowed(oldName, newName string) bool {
-	return p.allowed(oldName, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, oldName), user.PermDelete) &&
-		p.allowed(newName, user.PermWrite, false) && subtreeGrants(p.user, absPath(p.home, newName), user.PermWrite)
+func (p permissionFs) deletable(name string) bool {
+	return p.allowed(name, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, name), user.PermDelete)
 }
 
 func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error {
-	if !p.renameAllowed(oldName, newName) {
+	if !p.deletable(oldName) || !p.allowed(newName, user.PermWrite, false) ||
+		!subtreeGrants(p.user, absPath(p.home, newName), user.PermWrite) {
 		return denied("rename", oldName)
 	}
-	// the filer's rename replaces an existing target
-	if _, err := p.FileSystem.Stat(ctx, newName); err == nil &&
-		!(p.allowed(newName, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, newName), user.PermDelete)) {
-		return denied("rename", newName)
+	if err := p.renameKeepsAcl(ctx, oldName, newName); err != nil {
+		return err
 	}
-	return p.FileSystem.Rename(ctx, oldName, newName)
+	if p.deletable(newName) {
+		return p.FileSystem.Rename(ctx, oldName, newName)
+	}
+	// the filer's rename replaces an existing target: without delete there,
+	// the target must be absent, also when it appears during the rename
+	if _, err := p.FileSystem.Stat(ctx, newName); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return denied("rename", newName)
+		}
+		return err
+	}
+	return renameNoReplace(ctx, p.FileSystem, oldName, newName)
+}
+
+// renameKeepsAcl refuses a rename that moves an entry to where the user's
+// Permissions grant more than where it is now, as the SFTP server does: the
+// moved entry itself, and every configured entry below the source or the
+// destination, is compared in both places.
+func (p permissionFs) renameKeepsAcl(ctx context.Context, oldName, newName string) error {
+	absOld, absNew := absPath(p.home, oldName), absPath(p.home, newName)
+	fi, err := p.FileSystem.Stat(ctx, oldName)
+	if err != nil {
+		return err
+	}
+	type move struct {
+		src, dst string
+		isDir    bool
+	}
+	moves := []move{{absOld, absNew, fi.IsDir()}}
+	seen := map[string]bool{absOld: true}
+	for key := range p.user.Permissions {
+		key = path.Clean(key)
+		var src string
+		switch {
+		case user.PathWithin(absOld, key):
+			src = key
+		case user.PathWithin(absNew, key):
+			src = path.Join(absOld, strings.TrimPrefix(key, absNew))
+		default:
+			continue
+		}
+		if seen[src] {
+			continue
+		}
+		seen[src] = true
+		// only an entry that exists moves; a lookup error is not proof of that
+		fi, err := p.FileSystem.Stat(ctx, path.Join("/", strings.TrimPrefix(src, p.home)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		moves = append(moves, move{src, path.Join(absNew, strings.TrimPrefix(src, absOld)), fi.IsDir()})
+	}
+	for _, m := range moves {
+		// files below a moved directory resolve in the file shape, where
+		// list no longer counts as read
+		shapes := []bool{m.isDir}
+		if m.isDir {
+			shapes = append(shapes, false)
+		}
+		for _, isDir := range shapes {
+			for _, perm := range []string{user.PermRead, user.PermList, user.PermWrite, user.PermDelete} {
+				if !p.user.HasPermission(m.src, perm, isDir) && p.user.HasPermission(m.dst, perm, isDir) {
+					return denied("rename", oldName)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // parkingFs authorizes renameOverTarget to park newName's target under a
 // hidden sibling. The user's entries do not cover that name, so once the
 // target may be removed, parking, restoring and removing it run unchecked.
 func (p permissionFs) parkingFs(newName string) (webdav.FileSystem, error) {
-	if !p.allowed(newName, user.PermDelete, false) || !subtreeGrants(p.user, absPath(p.home, newName), user.PermDelete) {
+	if !p.deletable(newName) {
 		return nil, denied("rename", newName)
 	}
 	return p.FileSystem, nil
-}
-
-func (p permissionFs) renameNoReplace(ctx context.Context, oldName, newName string) error {
-	if !p.renameAllowed(oldName, newName) {
-		return denied("rename", oldName)
-	}
-	return renameNoReplace(ctx, p.FileSystem, oldName, newName)
 }
 
 // Stat is allowed with read (or list, on a directory), write or delete
@@ -475,7 +554,12 @@ func (f listedFile) Stat() (os.FileInfo, error) {
 // sniff the content it may not read.
 type listedInfo struct{ os.FileInfo }
 
-func (i listedInfo) ContentType(context.Context) (string, error) {
+func (i listedInfo) ContentType(ctx context.Context) (string, error) {
+	if c, ok := i.FileInfo.(webdav.ContentTyper); ok {
+		if t, err := c.ContentType(ctx); err != webdav.ErrNotImplemented {
+			return t, err
+		}
+	}
 	if t := mime.TypeByExtension(path.Ext(i.Name())); t != "" {
 		return t, nil
 	}
