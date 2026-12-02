@@ -975,3 +975,28 @@ func TestUserLockSystemCreateDeepLock(t *testing.T) {
 		t.Fatalf("zero-depth lock: %v", err)
 	}
 }
+
+// Locks are capped in time, so a lock whose owner was removed or lost write
+// (and so cannot refresh it) does not block other users for good.
+func TestUserLockSystemCapsDuration(t *testing.T) {
+	ls := userLockSystem{LockSystem: webdav.NewMemLS(), home: "/", owner: "a", key: []byte("k")}
+	now := time.Now()
+	token, err := ls.Create(now, webdav.LockDetails{Root: "/f", Duration: -1, ZeroDepth: true}) // Infinite
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := webdav.LockDetails{Root: "/f", Duration: time.Minute, ZeroDepth: true}
+	if _, err := ls.Create(now.Add(time.Minute), other); err != webdav.ErrLocked {
+		t.Fatalf("lock not held within the cap: %v", err)
+	}
+	if _, err := ls.Create(now.Add(maxLockDuration+time.Second), other); err != nil {
+		t.Fatalf("an Infinite lock still holds after the cap: %v", err)
+	}
+	token, err = ls.Create(now, webdav.LockDetails{Root: "/g", Duration: time.Minute, ZeroDepth: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if details, err := ls.Refresh(now, token, 24*time.Hour); err != nil || details.Duration != maxLockDuration {
+		t.Fatalf("refresh granted %v, %v", details.Duration, err)
+	}
+}

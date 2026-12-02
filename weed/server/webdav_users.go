@@ -635,6 +635,17 @@ func (l userLockSystem) permits(root string, zeroDepth bool) bool {
 		(zeroDepth || subtreeGrants(l.user, root, user.PermWrite))
 }
 
+// maxLockDuration caps a lock's timeout (including Infinite): a lock is
+// re-authorized on refresh, so one its owner may no longer hold expires.
+const maxLockDuration = time.Hour
+
+func capLockDuration(d time.Duration) time.Duration {
+	if d < 0 || d > maxLockDuration {
+		return maxLockDuration
+	}
+	return d
+}
+
 // foreignToken never matches a memLS token (those are decimal numbers).
 const foreignToken = "-"
 
@@ -684,6 +695,7 @@ func (l userLockSystem) Confirm(now time.Time, name0, name1 string, conditions .
 
 func (l userLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
 	details.Root = absPath(l.home, details.Root)
+	details.Duration = capLockDuration(details.Duration)
 	// x/net also takes temporary zero-depth locks for MKCOL, DELETE and the
 	// like, which need no write; a zero-depth LOCK is checked up front
 	if !details.ZeroDepth && !l.permits(details.Root, false) {
@@ -701,7 +713,7 @@ func (l userLockSystem) Refresh(now time.Time, token string, duration time.Durat
 	if !ok {
 		return webdav.LockDetails{}, webdav.ErrNoSuchLock
 	}
-	details, err := l.LockSystem.Refresh(now, inner, duration)
+	details, err := l.LockSystem.Refresh(now, inner, capLockDuration(duration))
 	if err != nil {
 		return details, err
 	}
