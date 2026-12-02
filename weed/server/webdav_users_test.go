@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/net/webdav"
 
@@ -54,10 +55,7 @@ func newWebDavUserFixtureAt(t *testing.T, confine string, users []*user.User) *w
 		t.Fatal(err)
 	}
 	f.store = &countingUserStore{FileStore: fileStore}
-	build := func(fs webdav.FileSystem, ls webdav.LockSystem) http.Handler {
-		return &webdav.Handler{FileSystem: fs, LockSystem: ls}
-	}
-	f.handler = newWebDavUserHandler(webdav.Dir(f.root), confine, f.store, build)
+	f.handler = newWebDavUserHandler(webdav.Dir(f.root), confine, f.store, newWebDavHandler)
 	f.server = httptest.NewServer(f.handler)
 	t.Cleanup(f.server.Close)
 	return f
@@ -407,6 +405,8 @@ func TestWebDavUserHomeRecreated(t *testing.T) {
 		}},
 	})
 	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/a.txt", "a", nil)
+	defer func(d time.Duration) { homeRecheckInterval = d }(homeRecheckInterval)
+	homeRecheckInterval = 0
 	if err := os.RemoveAll(filepath.Join(f.root, "home")); err != nil {
 		t.Fatal(err)
 	}
@@ -528,4 +528,96 @@ func TestCopyMoveGuardHandlerPermissionDenied(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status %d, want 403", w.Code)
 	}
+}
+
+// An entry for the item itself decides: a listed folder does not reveal an
+// item whose own entry grants nothing.
+func TestWebDavUserOwnEntryHidesFromListing(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "u", Password: "u", HomeDir: "/home/u", Uid: 1000, Permissions: map[string][]string{
+			"/home/u":             {user.PermList},
+			"/home/u/salary.xlsx": {},
+		}},
+	})
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/home", "", nil)
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/home/u", "", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/u/salary.xlsx", "x", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/u/menu.txt", "x", nil)
+	resp := f.expect(http.StatusMultiStatus, "u", "u", "PROPFIND", "/", "", map[string]string{"Depth": "1"})
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "salary") || !strings.Contains(string(body), "menu.txt") {
+		t.Errorf("listing: %s", body)
+	}
+	f.expect(http.StatusForbidden, "u", "u", "PROPFIND", "/salary.xlsx", "", map[string]string{"Depth": "0"})
+}
+
+// A COPY of a folder onto an existing one is refused up front when the
+// user cannot create folders there: x/net removes the target first.
+func TestWebDavUserCopyFolderNeedsMkdir(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a": {user.PermRead, user.PermWrite, user.PermDelete, user.PermList},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/photos", "/home/a/backup"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/backup/keep.jpg", "x", nil)
+	f.expect(http.StatusForbidden, "a", "a", "COPY", "/photos", "",
+		map[string]string{"Destination": f.server.URL + "/backup", "Overwrite": "T"})
+	if !f.exists("home/a/backup/keep.jpg") {
+		t.Fatal("refused COPY removed the destination")
+	}
+}
+
+// The parked target of an overwriting MOVE lives under a hidden sibling the
+// user's entries do not cover; parking, restoring and removing it are part
+// of the authorized MOVE.
+func TestWebDavUserMoveOntoFolderCleansUp(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":     {user.PermRead, user.PermWrite, user.PermList, user.PermMkdir},
+			"/home/a/src": {user.PermAll},
+			"/home/a/dst": {user.PermAll},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/src", "/home/a/dst"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/src/s.txt", "s", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/dst/d.txt", "d", nil)
+	f.expect(http.StatusNoContent, "a", "a", "MOVE", "/src", "",
+		map[string]string{"Destination": f.server.URL + "/dst", "Overwrite": "T"})
+	entries, err := os.ReadDir(filepath.Join(f.root, "home/a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != "dst" || !f.exists("home/a/dst/s.txt") {
+		t.Fatalf("after MOVE: %v", names)
+	}
+}
+
+// A destination parent the user may not stat is answered 403, not 500.
+func TestWebDavUserMoveParentNotStattable(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":             {user.PermDelete},
+			"/home/a/drop":        {user.PermMkdir},
+			"/home/a/drop/target": {user.PermWrite},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/drop"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/x.txt", "x", nil)
+	f.expect(http.StatusForbidden, "a", "a", "MOVE", "/x.txt", "",
+		map[string]string{"Destination": f.server.URL + "/drop/target"})
 }

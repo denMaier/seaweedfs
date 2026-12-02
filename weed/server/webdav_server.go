@@ -236,9 +236,20 @@ func (f deferredDeleteFS) Rename(ctx context.Context, oldName, newName string) e
 // name so a refused rename can put it back; the parked entry is only
 // removed once the move has landed.
 func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newName string) error {
+	// a per-user file system checks the MOVE itself, then lets the parked
+	// target's hidden name be handled without its own permission checks
+	park := fs
+	if p, ok := fs.(interface {
+		parkingFs(string) (webdav.FileSystem, error)
+	}); ok {
+		var err error
+		if park, err = p.parkingFs(newName); err != nil {
+			return err
+		}
+	}
 	dir, base := path.Split(strings.TrimRight(newName, "/"))
 	spare := fmt.Sprintf("%s.%s.webdav-moved-%x", dir, base, uint32(util.RandomInt32()))
-	if err := fs.Rename(ctx, newName, spare); err != nil {
+	if err := park.Rename(ctx, newName, spare); err != nil {
 		return err
 	}
 	if err := fs.Rename(ctx, oldName, newName); err != nil {
@@ -248,7 +259,7 @@ func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newNam
 		defer cancel()
 		// newName may have been claimed while the target was parked; the
 		// restore must refuse to replace it rather than clobber new data
-		if backErr := renameNoReplace(restoreCtx, fs, spare, newName); backErr != nil {
+		if backErr := renameNoReplace(restoreCtx, park, spare, newName); backErr != nil {
 			glog.WarningfCtx(restoreCtx, "restore moved-aside %s to %s: %v", spare, newName, backErr)
 		}
 		return err
@@ -260,7 +271,7 @@ func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newNam
 		if attempt > 0 {
 			time.Sleep(2 * time.Second)
 		}
-		if removeErr = fs.RemoveAll(cleanupCtx, spare); removeErr == nil {
+		if removeErr = park.RemoveAll(cleanupCtx, spare); removeErr == nil {
 			return nil
 		}
 	}
@@ -386,6 +397,8 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 					if pfi, err := h.fs.Stat(r.Context(), parent); err != nil {
 						if os.IsNotExist(err) {
 							w.WriteHeader(http.StatusConflict)
+						} else if errors.Is(err, os.ErrPermission) {
+							w.WriteHeader(http.StatusForbidden)
 						} else {
 							w.WriteHeader(http.StatusInternalServerError)
 						}

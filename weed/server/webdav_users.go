@@ -57,7 +57,7 @@ type webDavUserHandler struct {
 	mu          sync.Mutex
 	credentials map[[sha256.Size]byte]time.Time // verified credential -> expiry
 	generation  uint64                          // bumped by Reload
-	homes       sync.Map                        // home dirs already ensured
+	homes       sync.Map                        // home dir -> time it was last ensured
 }
 
 func newWebDavUserHandler(root webdav.FileSystem, confine string, store WebDavUserStore, build func(webdav.FileSystem, webdav.LockSystem) http.Handler) *webDavUserHandler {
@@ -93,10 +93,15 @@ func (h *webDavUserHandler) warnUid0() {
 	if err != nil {
 		return
 	}
+	var uid0 []string
 	for _, name := range names {
 		if u, err := h.store.GetUser(name); err == nil && u.Uid == 0 && !isWebDavSuperuser(u) {
-			glog.Warningf("webdav: user %s has Uid 0; WebDAV enforces its Permissions, SFTP does not", name)
+			uid0 = append(uid0, name)
 		}
+	}
+	if len(uid0) > 0 {
+		glog.Warningf("webdav: %d user(s) with Uid 0 (or none set) get their Permissions enforced, though SFTP treats them as superusers: %s",
+			len(uid0), strings.Join(uid0, ", "))
 	}
 }
 
@@ -210,17 +215,18 @@ func userHome(u *user.User) string {
 	return path.Clean("/" + u.HomeDir)
 }
 
+// homeRecheckInterval is how long an ensured home is trusted to exist.
+var homeRecheckInterval = time.Minute
+
 // ensureHome creates the home directory and any missing parents, as the
-// SFTP server does on login. A home seen before costs one Stat, so a home
-// removed later is created again.
+// SFTP server does on login. It is checked again after homeRecheckInterval,
+// so a home removed later is created again.
 func (h *webDavUserHandler) ensureHome(ctx context.Context, home string) error {
 	if home == "/" {
 		return nil
 	}
-	if _, done := h.homes.Load(home); done {
-		if _, err := h.root.Stat(ctx, home); err == nil {
-			return nil
-		}
+	if at, ok := h.homes.Load(home); ok && time.Since(at.(time.Time)) < homeRecheckInterval {
+		return nil
 	}
 	dir := ""
 	for _, part := range strings.Split(strings.TrimPrefix(home, "/"), "/") {
@@ -229,7 +235,7 @@ func (h *webDavUserHandler) ensureHome(ctx context.Context, home string) error {
 			return err
 		}
 	}
-	h.homes.Store(home, struct{}{})
+	h.homes.Store(home, time.Now())
 	return nil
 }
 
@@ -280,7 +286,18 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 			return true // malformed: let the webdav handler answer 400
 		}
 		dstPath := absPath(home, dst.Path)
-		return u.HasPermission(dstPath, user.PermWrite, false) && subtreeGrants(u, dstPath, user.PermWrite)
+		if !u.HasPermission(dstPath, user.PermWrite, false) || !subtreeGrants(u, dstPath, user.PermWrite) {
+			return false
+		}
+		// copying a folder creates folders, and x/net removes an existing
+		// destination before it finds out it may not
+		if r.Method == "COPY" {
+			if fi, err := h.root.Stat(r.Context(), target); err == nil && fi.IsDir() {
+				return u.HasPermission(path.Dir(dstPath), user.PermMkdir, true) &&
+					u.HasPermission(dstPath, user.PermMkdir, true) && subtreeGrants(u, dstPath, user.PermMkdir)
+			}
+		}
+		return true
 	}
 	return true
 }
@@ -299,8 +316,14 @@ func subtreeGrants(u *user.User, name, perm string) bool {
 }
 
 // listedByParent reports whether name's directory grants list (or read), so
-// name itself may be seen in a listing.
+// name itself may be seen in a listing. An entry for name itself decides
+// alone, so a stricter one keeps it hidden.
 func listedByParent(u *user.User, name string) bool {
+	for p := range u.Permissions {
+		if path.Clean(p) == name {
+			return false
+		}
+	}
 	return u.HasPermission(path.Dir(name), user.PermRead, true)
 }
 
@@ -382,6 +405,16 @@ func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error
 		return denied("rename", oldName)
 	}
 	return p.FileSystem.Rename(ctx, oldName, newName)
+}
+
+// parkingFs authorizes renameOverTarget to park newName's target under a
+// hidden sibling. The user's entries do not cover that name, so once the
+// target may be removed, parking, restoring and removing it run unchecked.
+func (p permissionFs) parkingFs(newName string) (webdav.FileSystem, error) {
+	if !p.allowed(newName, user.PermDelete, false) || !subtreeGrants(p.user, absPath(p.home, newName), user.PermDelete) {
+		return nil, denied("rename", newName)
+	}
+	return p.FileSystem, nil
 }
 
 func (p permissionFs) renameNoReplace(ctx context.Context, oldName, newName string) error {
