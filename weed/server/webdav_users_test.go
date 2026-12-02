@@ -869,3 +869,109 @@ func TestWebDavUserReadCheckFailsClosed(t *testing.T) {
 	f.expect(http.StatusForbidden, "l", "l", http.MethodGet, "/doc.txt", "", nil)
 	f.expect(http.StatusNotFound, "l", "l", http.MethodGet, "/missing.txt", "", nil)
 }
+
+// A refresh re-checks the lock's own root and depth: a deep lock does not
+// outlive the write permission it was taken with.
+func TestWebDavUserDeepLockRefreshRechecked(t *testing.T) {
+	a := &user.User{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: all("/home/a")}
+	f := newWebDavUserFixture(t, []*user.User{a})
+	f.expect(http.StatusCreated, "a", "a", "MKCOL", "/docs", "", nil)
+	f.expect(http.StatusCreated, "a", "a", "MKCOL", "/docs/ro", "", nil)
+	resp := f.expect(http.StatusOK, "a", "a", "LOCK", "/docs", lockBody(), map[string]string{"Depth": "infinity"})
+	token := resp.Header.Get("Lock-Token")
+
+	a.Permissions["/home/a/docs/ro"] = []string{user.PermRead}
+	f.writeUsers([]*user.User{a})
+	f.handler.Reload()
+	for _, target := range []string{"/docs", "/"} {
+		if resp := f.do("a", "a", "LOCK", target, "", map[string]string{"If": "(" + token + ")", "Timeout": "Second-600"}); resp.StatusCode < 400 {
+			t.Fatalf("refresh of a deep lock via %s answered %d", target, resp.StatusCode)
+		}
+	}
+}
+
+// Without read on a target or list on its folder, a missing and an
+// existing target look the same.
+func TestWebDavUserNoExistenceProbe(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":         {user.PermAll},
+			"/home/a/private": {},
+		}},
+	})
+	if err := os.MkdirAll(filepath.Join(f.root, "home/a/private"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "home/a/private/salary.xlsx"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(http.StatusForbidden, "a", "a", http.MethodGet, "/private/salary.xlsx", "", nil)
+	f.expect(http.StatusForbidden, "a", "a", http.MethodGet, "/private/missing.xlsx", "", nil)
+}
+
+// etagFS serves FileInfo with a content-hash ETag, as the filer does.
+type etagFS struct{ webdav.FileSystem }
+
+func (f etagFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	fi, err := f.FileSystem.Stat(ctx, name)
+	if err != nil || fi.IsDir() {
+		return fi, err
+	}
+	return etagInfo{fi}, nil
+}
+
+func (f etagFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	return etagFile{file}, nil
+}
+
+type etagFile struct{ webdav.File }
+
+func (f etagFile) Stat() (os.FileInfo, error) {
+	fi, err := f.File.Stat()
+	if err != nil || fi.IsDir() {
+		return fi, err
+	}
+	return etagInfo{fi}, nil
+}
+
+// PROPFIND shows a list-only user no content hash; a reader sees it.
+func TestWebDavUserListOnlyETagInPropfind(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "l", Password: "l", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{"/home/a": {user.PermList}}},
+		{Username: "r", Password: "r", HomeDir: "/home/a", Uid: 1001, Permissions: map[string][]string{"/home/a": {user.PermRead, user.PermList}}},
+	})
+	if err := os.MkdirAll(filepath.Join(f.root, "home/a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "home/a/doc.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.handler.root = etagFS{f.handler.root}
+	for who, want := range map[string]bool{"l": false, "r": true} {
+		resp := f.expect(http.StatusMultiStatus, who, who, "PROPFIND", "/", "", map[string]string{"Depth": "1"})
+		body, _ := io.ReadAll(resp.Body)
+		if got := strings.Contains(string(body), "md5-of-content"); got != want {
+			t.Errorf("user %s sees the content ETag: %v, want %v", who, got, want)
+		}
+	}
+}
+
+// The lock system refuses a deep lock past the user's write permission even
+// when the request check took it for a refresh (chunked body, If header).
+func TestUserLockSystemCreateDeepLock(t *testing.T) {
+	u := &user.User{Username: "a", Uid: 1000, Permissions: map[string][]string{
+		"/home/a":    {user.PermAll},
+		"/home/a/ro": {user.PermRead},
+	}}
+	ls := userLockSystem{LockSystem: webdav.NewMemLS(), home: "/home/a", owner: "a", key: []byte("k"), user: u}
+	if _, err := ls.Create(time.Now(), webdav.LockDetails{Root: "/", Duration: time.Minute}); err == nil {
+		t.Fatal("deep lock over a read-only folder created")
+	}
+	if _, err := ls.Create(time.Now(), webdav.LockDetails{Root: "/", Duration: time.Minute, ZeroDepth: true}); err != nil {
+		t.Fatalf("zero-depth lock: %v", err)
+	}
+}

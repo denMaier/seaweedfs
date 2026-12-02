@@ -215,6 +215,9 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fs = permissionFs{FileSystem: fs, user: u, home: home}
 	}
 	ls := userLockSystem{LockSystem: h.locks, home: home, owner: username, key: h.lockKey}
+	if !isWebDavSuperuser(u) {
+		ls.user = u
+	}
 
 	h.build(fs, ls).ServeHTTP(w, r)
 }
@@ -287,6 +290,10 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		if u.HasPermission(target, user.PermRead, false) {
 			return true
 		}
+		// without list on the target or its folder, whether it exists stays hidden
+		if !u.HasPermission(target, user.PermRead, true) && !listedByParent(u, target) {
+			return false
+		}
 		// "list" grants read on directories only; a missing target is left
 		// to the handler's 404
 		fi, err := h.root.Stat(r.Context(), target)
@@ -302,8 +309,9 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		return u.HasPermission(target, user.PermWrite, false)
 	case "LOCK":
 		// locks are shared by all users; a deep one covers the subtree. A
-		// refresh (If header, no body) keeps the existing lock's depth.
-		refresh := r.ContentLength == 0 && r.Header.Get("If") != ""
+		// refresh (If header, no body) keeps the existing lock's depth and
+		// is checked by userLockSystem.Refresh against the lock itself.
+		refresh := r.ContentLength <= 0 && r.Header.Get("If") != ""
 		return u.HasPermission(target, user.PermWrite, false) &&
 			(refresh || r.Header.Get("Depth") == "0" || subtreeGrants(u, target, user.PermWrite))
 	case http.MethodDelete:
@@ -617,6 +625,14 @@ type userLockSystem struct {
 	home  string
 	owner string
 	key   []byte
+	user  *user.User // nil for the superuser
+}
+
+// permits reports whether the user may hold a lock rooted at the absolute
+// path root: a lock blocks other users' writes wherever it reaches.
+func (l userLockSystem) permits(root string, zeroDepth bool) bool {
+	return l.user == nil || l.user.HasPermission(root, user.PermWrite, false) &&
+		(zeroDepth || subtreeGrants(l.user, root, user.PermWrite))
 }
 
 // foreignToken never matches a memLS token (those are decimal numbers).
@@ -668,6 +684,11 @@ func (l userLockSystem) Confirm(now time.Time, name0, name1 string, conditions .
 
 func (l userLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
 	details.Root = absPath(l.home, details.Root)
+	// x/net also takes temporary zero-depth locks for MKCOL, DELETE and the
+	// like, which need no write; a zero-depth LOCK is checked up front
+	if !details.ZeroDepth && !l.permits(details.Root, false) {
+		return "", os.ErrPermission
+	}
 	token, err := l.LockSystem.Create(now, details)
 	if err != nil {
 		return "", err
@@ -683,6 +704,11 @@ func (l userLockSystem) Refresh(now time.Time, token string, duration time.Durat
 	details, err := l.LockSystem.Refresh(now, inner, duration)
 	if err != nil {
 		return details, err
+	}
+	// the lock's reach is checked again, as permissions may have shrunk
+	if !l.permits(details.Root, details.ZeroDepth) {
+		l.LockSystem.Unlock(now, inner)
+		return webdav.LockDetails{}, webdav.ErrNoSuchLock
 	}
 	details.Root = l.relative(details.Root)
 	return details, nil
