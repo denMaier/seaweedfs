@@ -65,7 +65,7 @@ func init() {
 	webDavStandaloneOptions.userStoreFile = cmdWebDav.Flag.String("userStoreFile", "", webDavUserStoreFileHelp)
 }
 
-const webDavUserStoreFileHelp = "path to JSON file of users, home directories and permissions (same format as sftp -userStoreFile); replaces [webdav.basic_auth]; reloaded on SIGHUP"
+const webDavUserStoreFileHelp = "path to JSON file of users, home directories and permissions (same format as sftp -userStoreFile; absolute filer paths; only user \"root\" bypasses Permissions); replaces [webdav.basic_auth]; reloaded on SIGHUP"
 
 var cmdWebDav = &Command{
 	UsageLine: "webdav -port=7333 -filer=<ip:port>",
@@ -75,7 +75,9 @@ var cmdWebDav = &Command{
 	With -userStoreFile, each user logs in with their own password and sees
 	only their HomeDir, with the Permissions from the file enforced. The file
 	uses the same format as "weed sftp -userStoreFile", so one file can serve
-	both. Passwords may be bcrypt hashes (htpasswd -nbB user pass).
+	both: HomeDir and Permissions are absolute filer paths. With -filer.path,
+	a user whose HomeDir is outside it is refused. Only the user named "root"
+	bypasses Permissions; unlike SFTP, Uid 0 alone does not.
 
 `,
 }
