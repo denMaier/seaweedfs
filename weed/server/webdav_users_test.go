@@ -495,13 +495,20 @@ func TestRenameOverTargetRestoreNoReplaceThroughUserFs(t *testing.T) {
 	u := &user.User{Username: "alice", Uid: 1000, Permissions: all("/home/alice")}
 	fs := permissionFs{FileSystem: NewWrappedFs(inner, "/home/alice"), user: u, home: "/home/alice"}
 
-	if err := renameOverTarget(ctx, fs, "/src", "/dst"); err == nil {
-		t.Fatal("rename succeeded")
+	if err := mem.Mkdir(ctx, "/home/alice/dst/keep", 0755); err != nil {
+		t.Fatal(err) // non-empty, so the MOVE parks dst aside
+	}
+	req := httptest.NewRequest("MOVE", "http://x/src", nil)
+	req.Header.Set("Destination", "http://x/dst")
+	w := httptest.NewRecorder()
+	newWebDavHandler(fs, webdav.NewMemLS()).ServeHTTP(w, req)
+	if w.Code < 400 {
+		t.Fatalf("MOVE succeeded: %d", w.Code)
 	}
 	if len(calls) != 1 || !strings.HasSuffix(calls[0], " -> /home/alice/dst") {
 		t.Fatalf("restore did not use a no-replace rename: %v", calls)
 	}
-	if _, err := mem.Stat(ctx, "/home/alice/dst"); err != nil {
+	if _, err := mem.Stat(ctx, "/home/alice/dst/keep"); err != nil {
 		t.Fatalf("destination not restored: %v", err)
 	}
 }
