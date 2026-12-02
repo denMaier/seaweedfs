@@ -621,3 +621,35 @@ func TestWebDavUserMoveParentNotStattable(t *testing.T) {
 	f.expect(http.StatusForbidden, "a", "a", "MOVE", "/x.txt", "",
 		map[string]string{"Destination": f.server.URL + "/drop/target"})
 }
+
+// Replacing an existing MOVE or COPY destination removes it, so it needs
+// delete there; the filer's rename would otherwise replace it silently.
+func TestWebDavUserOverwriteNeedsDelete(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":         {user.PermRead, user.PermWrite, user.PermList},
+			"/home/a/src.txt": {user.PermAll},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/src.txt", "src", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/dst.txt", "dst", nil)
+	for _, method := range []string{"MOVE", "COPY"} {
+		f.expect(http.StatusForbidden, "a", "a", method, "/src.txt", "",
+			map[string]string{"Destination": f.server.URL + "/dst.txt"})
+	}
+	u, _ := f.store.GetUser("a")
+	fs := permissionFs{FileSystem: NewWrappedFs(webdav.Dir(f.root), "/home/a"), user: u, home: "/home/a"}
+	if err := fs.Rename(t.Context(), "/src.txt", "/dst.txt"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Rename over dst.txt: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(f.root, "home/a/dst.txt")); string(b) != "dst" {
+		t.Fatalf("destination replaced: %q", b)
+	}
+	// a new destination needs only write
+	f.expect(http.StatusCreated, "a", "a", "COPY", "/src.txt", "",
+		map[string]string{"Destination": f.server.URL + "/new.txt"})
+}

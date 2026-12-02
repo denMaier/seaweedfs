@@ -289,6 +289,13 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		if !u.HasPermission(dstPath, user.PermWrite, false) || !subtreeGrants(u, dstPath, user.PermWrite) {
 			return false
 		}
+		// replacing an existing destination removes it
+		if r.Header.Get("Overwrite") != "F" {
+			if _, err := h.root.Stat(r.Context(), dstPath); err == nil &&
+				!(u.HasPermission(dstPath, user.PermDelete, false) && subtreeGrants(u, dstPath, user.PermDelete)) {
+				return false
+			}
+		}
 		// copying a folder creates folders, and x/net removes an existing
 		// destination before it finds out it may not
 		if r.Method == "COPY" {
@@ -403,6 +410,11 @@ func (p permissionFs) renameAllowed(oldName, newName string) bool {
 func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error {
 	if !p.renameAllowed(oldName, newName) {
 		return denied("rename", oldName)
+	}
+	// the filer's rename replaces an existing target
+	if _, err := p.FileSystem.Stat(ctx, newName); err == nil &&
+		!(p.allowed(newName, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, newName), user.PermDelete)) {
+		return denied("rename", newName)
 	}
 	return p.FileSystem.Rename(ctx, oldName, newName)
 }
