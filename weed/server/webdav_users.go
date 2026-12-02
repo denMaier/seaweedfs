@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/webdav"
 
@@ -176,6 +177,10 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		challenge(w)
 		return
 	}
+	if !validUTF8Paths(r) {
+		http.Error(w, "invalid UTF-8 in path", http.StatusBadRequest)
+		return
+	}
 	// look the user up on every request: a removed user loses access at once,
 	// and HomeDir or Permissions changes apply without a new login
 	u, err := h.store.GetUser(username)
@@ -212,6 +217,20 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ls := userLockSystem{LockSystem: h.locks, home: home, owner: username, key: h.lockKey}
 
 	h.build(fs, ls).ServeHTTP(w, r)
+}
+
+// validUTF8Paths reports whether the request path and any Destination are
+// UTF-8, as filer names must be.
+func validUTF8Paths(r *http.Request) bool {
+	if !utf8.ValidString(r.URL.Path) {
+		return false
+	}
+	if d := r.Header.Get("Destination"); d != "" {
+		if u, err := url.Parse(d); err == nil && !utf8.ValidString(u.Path) {
+			return false
+		}
+	}
+	return true
 }
 
 func challenge(w http.ResponseWriter) {
@@ -279,8 +298,12 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		}
 		// a file in a listed directory has properties, not readable content
 		return r.Method == "PROPFIND" && listedByParent(u, target)
-	case http.MethodPut, "PROPPATCH", "LOCK":
+	case http.MethodPut, "PROPPATCH":
 		return u.HasPermission(target, user.PermWrite, false)
+	case "LOCK":
+		// locks are shared by all users; a deep one covers the subtree
+		return u.HasPermission(target, user.PermWrite, false) &&
+			(r.Header.Get("Depth") == "0" || subtreeGrants(u, target, user.PermWrite))
 	case http.MethodDelete:
 		return u.HasPermission(target, user.PermDelete, false) && subtreeGrants(u, target, user.PermDelete)
 	case "MKCOL":

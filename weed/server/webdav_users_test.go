@@ -752,3 +752,34 @@ func TestPermissionFsRenameWithoutDeleteOnTarget(t *testing.T) {
 		t.Fatal("rename went ahead after the target lookup failed")
 	}
 }
+
+// A depth-infinity LOCK covers the whole subtree, and the lock table is
+// shared: it needs write wherever it reaches, or it blocks other users.
+func TestWebDavUserDeepLockNeedsSubtreeWrite(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":        {user.PermAll},
+			"/home/a/shared": {user.PermRead, user.PermList},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/shared"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	f.expect(http.StatusForbidden, "a", "a", "LOCK", "/", lockBody(), map[string]string{"Depth": "infinity"})
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/a/shared/doc.txt", "x", nil)
+	resp := f.expect(http.StatusOK, "a", "a", "LOCK", "/", lockBody(), map[string]string{"Depth": "0"})
+	f.expect(http.StatusNoContent, "a", "a", "UNLOCK", "/", "", map[string]string{"Lock-Token": resp.Header.Get("Lock-Token")})
+}
+
+// Names that are not UTF-8 are refused, as the SFTP server does.
+func TestWebDavUserInvalidUTF8(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{{Username: "root", Password: "r"}})
+	f.expect(http.StatusBadRequest, "root", "r", http.MethodPut, "/bad%ff.txt", "x", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/ok.txt", "x", nil)
+	f.expect(http.StatusBadRequest, "root", "r", "MOVE", "/ok.txt", "",
+		map[string]string{"Destination": f.server.URL + "/bad%ff.txt"})
+	if !f.exists("ok.txt") {
+		t.Fatal("MOVE to an invalid name went ahead")
+	}
+}
