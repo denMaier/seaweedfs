@@ -783,3 +783,70 @@ func TestWebDavUserInvalidUTF8(t *testing.T) {
 		t.Fatal("MOVE to an invalid name went ahead")
 	}
 }
+
+// etagInfo is a FileInfo whose ETag is a content hash.
+type etagInfo struct{ os.FileInfo }
+
+func (etagInfo) ETag(context.Context) (string, error) { return `"md5-of-content"`, nil }
+
+// A list-only entry must not expose a content hash as its ETag.
+func TestListedInfoHidesContentETag(t *testing.T) {
+	fi, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etag, err := (listedInfo{FileInfo: etagInfo{fi}}).ETag(t.Context()); err != webdav.ErrNotImplemented {
+		t.Fatalf("listed ETag %q, %v", etag, err)
+	}
+}
+
+// Refreshing a shallow lock carries no Depth header; it is not a deep lock.
+func TestWebDavUserLockRefresh(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r"},
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":         {user.PermAll},
+			"/home/a/docs/ro": {user.PermRead},
+		}},
+	})
+	for _, dir := range []string{"/home", "/home/a", "/home/a/docs"} {
+		f.expect(http.StatusCreated, "root", "r", "MKCOL", dir, "", nil)
+	}
+	resp := f.expect(http.StatusOK, "a", "a", "LOCK", "/docs", lockBody(), map[string]string{"Depth": "0"})
+	token := resp.Header.Get("Lock-Token")
+	f.expect(http.StatusOK, "a", "a", "LOCK", "/docs", "", map[string]string{"If": "(" + token + ")", "Timeout": "Second-600"})
+}
+
+// renameRecorderFS records renames reaching the filer.
+type renameRecorderFS struct {
+	webdav.FileSystem
+	calls *[]string
+}
+
+func (f renameRecorderFS) Rename(ctx context.Context, oldName, newName string) error {
+	*f.calls = append(*f.calls, oldName+" -> "+newName)
+	return f.FileSystem.Rename(ctx, oldName, newName)
+}
+
+// An overwriting MOVE that the ACL check refuses is refused before the
+// destination is parked aside.
+func TestWebDavUserRefusedMoveDoesNotPark(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "a", Password: "a", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a":      {user.PermAll},
+			"/home/a/in/x": {user.PermWrite, user.PermDelete},
+		}},
+	})
+	for _, dir := range []string{"home/a/in/x", "home/a/pub/keep"} {
+		if err := os.MkdirAll(filepath.Join(f.root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls []string
+	f.handler.root = renameRecorderFS{FileSystem: f.handler.root, calls: &calls}
+	f.expect(http.StatusForbidden, "a", "a", "MOVE", "/in", "",
+		map[string]string{"Destination": f.server.URL + "/pub", "Overwrite": "T"})
+	if len(calls) != 0 {
+		t.Fatalf("refused MOVE renamed: %v", calls)
+	}
+}

@@ -301,9 +301,11 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 	case http.MethodPut, "PROPPATCH":
 		return u.HasPermission(target, user.PermWrite, false)
 	case "LOCK":
-		// locks are shared by all users; a deep one covers the subtree
+		// locks are shared by all users; a deep one covers the subtree. A
+		// refresh (If header, no body) keeps the existing lock's depth.
+		refresh := r.ContentLength == 0 && r.Header.Get("If") != ""
 		return u.HasPermission(target, user.PermWrite, false) &&
-			(r.Header.Get("Depth") == "0" || subtreeGrants(u, target, user.PermWrite))
+			(refresh || r.Header.Get("Depth") == "0" || subtreeGrants(u, target, user.PermWrite))
 	case http.MethodDelete:
 		return u.HasPermission(target, user.PermDelete, false) && subtreeGrants(u, target, user.PermDelete)
 	case "MKCOL":
@@ -448,12 +450,18 @@ func (p permissionFs) deletable(name string) bool {
 	return p.allowed(name, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, name), user.PermDelete)
 }
 
-func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error {
+// renameChecks authorizes moving oldName to newName, apart from replacing
+// an existing newName.
+func (p permissionFs) renameChecks(ctx context.Context, oldName, newName string) error {
 	if !p.deletable(oldName) || !p.allowed(newName, user.PermWrite, false) ||
 		!subtreeGrants(p.user, absPath(p.home, newName), user.PermWrite) {
 		return denied("rename", oldName)
 	}
-	if err := p.renameKeepsAcl(ctx, oldName, newName); err != nil {
+	return p.renameKeepsAcl(ctx, oldName, newName)
+}
+
+func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error {
+	if err := p.renameChecks(ctx, oldName, newName); err != nil {
 		return err
 	}
 	if p.deletable(newName) {
@@ -528,12 +536,16 @@ func (p permissionFs) renameKeepsAcl(ctx context.Context, oldName, newName strin
 	return nil
 }
 
-// parkingFs authorizes renameOverTarget to park newName's target under a
-// hidden sibling. The user's entries do not cover that name, so once the
-// target may be removed, parking, restoring and removing it run unchecked.
-func (p permissionFs) parkingFs(newName string) (webdav.FileSystem, error) {
+// parkingFs authorizes renameOverTarget's whole move up front, so a refused
+// move never parks the target, and returns the file system to park newName's
+// target in under a hidden sibling. The user's entries do not cover that
+// name, so parking, restoring and removing it run unchecked.
+func (p permissionFs) parkingFs(ctx context.Context, oldName, newName string) (webdav.FileSystem, error) {
 	if !p.deletable(newName) {
 		return nil, denied("rename", newName)
+	}
+	if err := p.renameChecks(ctx, oldName, newName); err != nil {
+		return nil, err
 	}
 	return p.FileSystem, nil
 }
@@ -589,10 +601,9 @@ func (i listedInfo) ContentType(ctx context.Context) (string, error) {
 	return "application/octet-stream", nil
 }
 
-func (i listedInfo) ETag(ctx context.Context) (string, error) {
-	if e, ok := i.FileInfo.(webdav.ETager); ok {
-		return e.ETag(ctx)
-	}
+// ETag hides the stored ETag, which is a hash of the content; x/net then
+// derives one from the modification time and size.
+func (i listedInfo) ETag(context.Context) (string, error) {
 	return "", webdav.ErrNotImplemented
 }
 

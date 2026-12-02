@@ -240,10 +240,10 @@ func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newNam
 	// target's hidden name be handled without its own permission checks
 	park := fs
 	if p, ok := fs.(interface {
-		parkingFs(string) (webdav.FileSystem, error)
+		parkingFs(context.Context, string, string) (webdav.FileSystem, error)
 	}); ok {
 		var err error
-		if park, err = p.parkingFs(newName); err != nil {
+		if park, err = p.parkingFs(ctx, oldName, newName); err != nil {
 			return err
 		}
 	}
