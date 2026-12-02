@@ -57,6 +57,13 @@ func (w wrappedFs) Rename(ctx context.Context, oldName, newName string) error {
 	return w.FileSystem.Rename(ctx, oldName, newName)
 }
 
+func (w wrappedFs) renameNoReplace(ctx context.Context, oldName, newName string) error {
+	if path.Clean("/"+oldName) == "/" || path.Clean("/"+newName) == "/" {
+		return os.ErrInvalid
+	}
+	return renameNoReplace(ctx, w.FileSystem, w.confine(oldName), w.confine(newName))
+}
+
 func (w wrappedFs) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	name = w.confine(name)
 	return w.FileSystem.Stat(ctx, name)

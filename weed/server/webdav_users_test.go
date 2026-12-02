@@ -1,7 +1,9 @@
 package weed_server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +40,12 @@ type webDavUserFixture struct {
 
 func newWebDavUserFixture(t *testing.T, users []*user.User) *webDavUserFixture {
 	t.Helper()
+	return newWebDavUserFixtureAt(t, "/", users)
+}
+
+// newWebDavUserFixtureAt serves the users with -filer.path set to confine.
+func newWebDavUserFixtureAt(t *testing.T, confine string, users []*user.User) *webDavUserFixture {
+	t.Helper()
 	f := &webDavUserFixture{t: t, root: t.TempDir()}
 	f.users = filepath.Join(t.TempDir(), "users.json")
 	f.writeUsers(users)
@@ -49,7 +57,7 @@ func newWebDavUserFixture(t *testing.T, users []*user.User) *webDavUserFixture {
 	build := func(fs webdav.FileSystem, ls webdav.LockSystem) http.Handler {
 		return &webdav.Handler{FileSystem: fs, LockSystem: ls}
 	}
-	f.handler = newWebDavUserHandler(webdav.Dir(f.root), f.store, build)
+	f.handler = newWebDavUserHandler(webdav.Dir(f.root), confine, f.store, build)
 	f.server = httptest.NewServer(f.handler)
 	t.Cleanup(f.server.Close)
 	return f
@@ -95,6 +103,11 @@ func (f *webDavUserFixture) expect(status int, username, password, method, targe
 	return resp
 }
 
+// all grants everything under home.
+func all(home string) map[string][]string {
+	return map[string][]string{home: {user.PermAll}}
+}
+
 func (f *webDavUserFixture) exists(rel string) bool {
 	_, err := os.Stat(filepath.Join(f.root, rel))
 	return err == nil
@@ -102,9 +115,9 @@ func (f *webDavUserFixture) exists(rel string) bool {
 
 func TestWebDavUserAuthentication(t *testing.T) {
 	f := newWebDavUserFixture(t, []*user.User{
-		{Username: "alice", Password: "pw", HomeDir: "/home/alice", Uid: 0},
-		{Username: "plain", Password: "plainpw", HomeDir: "/home/plain", Uid: 0},
-		{Username: "keyonly", PublicKeys: []string{}, HomeDir: "/home/keyonly", Uid: 0},
+		{Username: "alice", Password: "pw", HomeDir: "/home/alice", Permissions: all("/home/alice")},
+		{Username: "plain", Password: "plainpw", HomeDir: "/home/plain", Permissions: all("/home/plain")},
+		{Username: "keyonly", PublicKeys: []string{}, HomeDir: "/home/keyonly"},
 	})
 
 	resp := f.expect(http.StatusUnauthorized, "", "", "PROPFIND", "/", "", nil)
@@ -120,8 +133,8 @@ func TestWebDavUserAuthentication(t *testing.T) {
 
 func TestWebDavUserHomeConfinement(t *testing.T) {
 	f := newWebDavUserFixture(t, []*user.User{
-		{Username: "alice", Password: "a", HomeDir: "/home/alice", Uid: 0},
-		{Username: "bob", Password: "b", HomeDir: "/home/bob", Uid: 0},
+		{Username: "alice", Password: "a", HomeDir: "/home/alice", Permissions: all("/home/alice")},
+		{Username: "bob", Password: "b", HomeDir: "/home/bob", Permissions: all("/home/bob")},
 	})
 
 	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/note.txt", "hi", nil)
@@ -213,9 +226,9 @@ func lockBody() string {
 func TestWebDavUserLocks(t *testing.T) {
 	// alice and bob share a home, carol reaches the same file from the parent
 	f := newWebDavUserFixture(t, []*user.User{
-		{Username: "alice", Password: "a", HomeDir: "/shared", Uid: 0},
-		{Username: "bob", Password: "b", HomeDir: "/shared", Uid: 0},
-		{Username: "carol", Password: "c", HomeDir: "/", Uid: 0},
+		{Username: "alice", Password: "a", HomeDir: "/shared", Permissions: all("/shared")},
+		{Username: "bob", Password: "b", HomeDir: "/shared", Permissions: all("/shared")},
+		{Username: "carol", Password: "c", HomeDir: "/", Permissions: all("/")},
 	})
 	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/f.txt", "v1", nil)
 
@@ -246,7 +259,7 @@ func TestWebDavUserLocks(t *testing.T) {
 }
 
 func TestWebDavUserCredentialCacheAndReload(t *testing.T) {
-	alice := &user.User{Username: "alice", Password: "old", HomeDir: "/home/alice", Uid: 0}
+	alice := &user.User{Username: "alice", Password: "old", HomeDir: "/home/alice", Permissions: all("/home/alice")}
 	f := newWebDavUserFixture(t, []*user.User{alice})
 	depth0 := map[string]string{"Depth": "0"}
 
@@ -275,4 +288,237 @@ func TestWebDavUserCredentialCacheAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expect(http.StatusUnauthorized, "alice", "new", "PROPFIND", "/", "", depth0)
+}
+
+// Only the "root" account bypasses Permissions over WebDAV: users.json
+// entries without a Uid decode as Uid 0 and must not become superusers.
+func TestWebDavUserUid0IsNotSuperuser(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "guest", Password: "g", HomeDir: "/pub", Permissions: map[string][]string{
+			"/pub": {user.PermRead, user.PermList},
+		}},
+		{Username: "root", Password: "r", HomeDir: "/"},
+	})
+	f.expect(http.StatusMultiStatus, "guest", "g", "PROPFIND", "/", "", map[string]string{"Depth": "0"}) // creates /pub
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/pub/doc.txt", "x", nil)
+	f.expect(http.StatusOK, "guest", "g", http.MethodGet, "/doc.txt", "", nil)
+	f.expect(http.StatusForbidden, "guest", "g", http.MethodPut, "/new.txt", "x", nil)
+	f.expect(http.StatusForbidden, "guest", "g", http.MethodDelete, "/doc.txt", "", nil)
+	f.expect(http.StatusForbidden, "guest", "g", "MOVE", "/doc.txt", "",
+		map[string]string{"Destination": f.server.URL + "/moved.txt"})
+	if !f.exists("pub/doc.txt") {
+		t.Fatal("guest removed doc.txt")
+	}
+}
+
+// A recursive DELETE, MOVE or COPY covers the whole subtree, so a more
+// restrictive Permissions entry below the target must stop it.
+func TestWebDavUserRecursivePermissions(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "alice", Password: "a", HomeDir: "/home/alice", Uid: 1000, Permissions: map[string][]string{
+			"/home/alice":                 {user.PermAll},
+			"/home/alice/projects/frozen": {user.PermRead, user.PermList},
+			"/home/alice/projects/hidden": {user.PermList},
+			"/home/alice/archive/locked":  {user.PermRead, user.PermList},
+		}},
+	})
+	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/projects", "", nil)
+	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/projects/frozen", "", nil)
+	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/archive", "", nil)
+	if err := os.WriteFile(filepath.Join(f.root, "home/alice/projects/frozen/f.txt"), []byte("f"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	f.expect(http.StatusForbidden, "alice", "a", http.MethodDelete, "/projects", "", nil)
+	f.expect(http.StatusForbidden, "alice", "a", "MOVE", "/projects", "",
+		map[string]string{"Destination": f.server.URL + "/p2"})
+	// the destination's subtree is written to as well
+	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/stuff", "", nil)
+	f.expect(http.StatusForbidden, "alice", "a", "MOVE", "/stuff", "",
+		map[string]string{"Destination": f.server.URL + "/archive"})
+	// hidden is list-only, so its contents cannot be copied out
+	f.expect(http.StatusForbidden, "alice", "a", "COPY", "/projects", "",
+		map[string]string{"Destination": f.server.URL + "/p3"})
+	if !f.exists("home/alice/projects/frozen/f.txt") {
+		t.Fatal("recursive operation removed the read-only subtree")
+	}
+
+	// the same calls through the file system, below the request check
+	u, _ := f.store.GetUser("alice")
+	fs := permissionFs{FileSystem: NewWrappedFs(webdav.Dir(f.root), "/home/alice"), user: u, home: "/home/alice"}
+	ctx := t.Context()
+	if err := fs.RemoveAll(ctx, "/projects"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("RemoveAll: %v", err)
+	}
+	if err := fs.Rename(ctx, "/projects", "/p2"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Rename: %v", err)
+	}
+}
+
+// A file in a listed directory shows up in PROPFIND even without read, but
+// its content stays closed.
+func TestWebDavUserListOnlySeesFiles(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r", HomeDir: "/"},
+		{Username: "lister", Password: "l", HomeDir: "/home/alice", Uid: 1002, Permissions: map[string][]string{
+			"/home/alice": {user.PermList},
+		}},
+	})
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/home", "", nil)
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/home/alice", "", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/alice/doc.txt", "content", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/home/alice/blob", "content", nil)
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/home/alice/sub", "", nil)
+
+	resp := f.expect(http.StatusMultiStatus, "lister", "l", "PROPFIND", "/", "", map[string]string{"Depth": "1"})
+	body, _ := io.ReadAll(resp.Body)
+	for _, name := range []string{"doc.txt", "blob", "sub"} {
+		if !strings.Contains(string(body), name) {
+			t.Errorf("PROPFIND listing lacks %s: %s", name, body)
+		}
+	}
+	f.expect(http.StatusMultiStatus, "lister", "l", "PROPFIND", "/doc.txt", "", map[string]string{"Depth": "0"})
+	f.expect(http.StatusForbidden, "lister", "l", http.MethodGet, "/doc.txt", "", nil)
+	f.expect(http.StatusForbidden, "lister", "l", "COPY", "/doc.txt", "",
+		map[string]string{"Destination": f.server.URL + "/copy.txt"})
+}
+
+// A delete-only user can remove entries: x/net stats the target first.
+func TestWebDavUserDeleteOnly(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "root", Password: "r", HomeDir: "/"},
+		{Username: "janitor", Password: "j", HomeDir: "/tmp", Uid: 1005, Permissions: map[string][]string{
+			"/tmp": {user.PermDelete},
+		}},
+	})
+	f.expect(http.StatusCreated, "root", "r", "MKCOL", "/tmp", "", nil)
+	f.expect(http.StatusCreated, "root", "r", http.MethodPut, "/tmp/junk.txt", "x", nil)
+	f.expect(http.StatusNoContent, "janitor", "j", http.MethodDelete, "/junk.txt", "", nil)
+	if f.exists("tmp/junk.txt") {
+		t.Fatal("junk.txt survived")
+	}
+}
+
+// A home removed after the first login is created again.
+func TestWebDavUserHomeRecreated(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "alice", Password: "a", HomeDir: "/home/alice", Uid: 1000, Permissions: map[string][]string{
+			"/home/alice": {user.PermAll},
+		}},
+	})
+	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/a.txt", "a", nil)
+	if err := os.RemoveAll(filepath.Join(f.root, "home")); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/b.txt", "b", nil)
+}
+
+// hookUserStore runs a hook after each password check.
+type hookUserStore struct {
+	*user.FileStore
+	after func()
+}
+
+func (s *hookUserStore) ValidatePassword(username string, password []byte) bool {
+	ok := s.FileStore.ValidatePassword(username, password)
+	if hook := s.after; hook != nil {
+		s.after = nil
+		hook()
+	}
+	return ok
+}
+
+// A password check that straddles a reload must not cache the old password.
+func TestWebDavUserReloadDuringValidation(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{{Username: "alice", Password: "old", HomeDir: "/"}})
+	store := &hookUserStore{FileStore: f.store.FileStore}
+	h := newWebDavUserHandler(webdav.Dir(f.root), "/", store, nil)
+	store.after = func() {
+		f.writeUsers([]*user.User{{Username: "alice", Password: "new", HomeDir: "/"}})
+		h.Reload()
+	}
+	if !h.authenticate("alice", "old") {
+		t.Fatal("old password refused before the reload")
+	}
+	if h.authenticate("alice", "old") {
+		t.Fatal("old password still accepted after the reload")
+	}
+}
+
+// HomeDir and Permissions are absolute filer paths, as for SFTP, whatever
+// -filer.path is; a home outside -filer.path is refused.
+func TestWebDavUserAbsolutePathsUnderFilerPath(t *testing.T) {
+	f := newWebDavUserFixtureAt(t, "/srv", []*user.User{
+		{Username: "alice", Password: "a", HomeDir: "/srv/alice", Uid: 1000, Permissions: map[string][]string{
+			"/srv/alice":    {user.PermAll},
+			"/srv/alice/ro": {user.PermRead, user.PermList},
+		}},
+		{Username: "out", Password: "o", HomeDir: "/elsewhere", Permissions: all("/elsewhere")},
+		{Username: "root", Password: "r"},
+	})
+	f.expect(http.StatusCreated, "alice", "a", http.MethodPut, "/note.txt", "hi", nil)
+	if !f.exists("srv/alice/note.txt") {
+		t.Fatal("home not resolved as an absolute filer path")
+	}
+	f.expect(http.StatusCreated, "alice", "a", "MKCOL", "/ro", "", nil)
+	f.expect(http.StatusForbidden, "alice", "a", http.MethodPut, "/ro/x.txt", "x", nil)
+	f.expect(http.StatusForbidden, "out", "o", "PROPFIND", "/", "", map[string]string{"Depth": "0"})
+	f.expect(http.StatusForbidden, "root", "r", "PROPFIND", "/", "", map[string]string{"Depth": "0"})
+	if f.exists("elsewhere") {
+		t.Fatal("home outside -filer.path was created")
+	}
+}
+
+// noReplaceRecorderFS records no-replace renames reaching the filer.
+type noReplaceRecorderFS struct {
+	webdav.FileSystem
+	calls *[]string
+}
+
+func (f noReplaceRecorderFS) renameNoReplace(ctx context.Context, oldName, newName string) error {
+	*f.calls = append(*f.calls, oldName+" -> "+newName)
+	return f.FileSystem.Rename(ctx, oldName, newName)
+}
+
+// The restore after a refused overwrite-MOVE must stay a no-replace rename
+// through the per-user wrappers, or it can clobber a concurrent upload.
+func TestRenameOverTargetRestoreNoReplaceThroughUserFs(t *testing.T) {
+	ctx := t.Context()
+	mem := webdav.NewMemFS()
+	for _, dir := range []string{"/home", "/home/alice", "/home/alice/src", "/home/alice/dst"} {
+		if err := mem.Mkdir(ctx, dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls []string
+	inner := noReplaceRecorderFS{FileSystem: failPairRenameFS{mem, "/home/alice/src", "/home/alice/dst"}, calls: &calls}
+	u := &user.User{Username: "alice", Uid: 1000, Permissions: all("/home/alice")}
+	fs := permissionFs{FileSystem: NewWrappedFs(inner, "/home/alice"), user: u, home: "/home/alice"}
+
+	if err := renameOverTarget(ctx, fs, "/src", "/dst"); err == nil {
+		t.Fatal("rename succeeded")
+	}
+	if len(calls) != 1 || !strings.HasSuffix(calls[0], " -> /home/alice/dst") {
+		t.Fatalf("restore did not use a no-replace rename: %v", calls)
+	}
+	if _, err := mem.Stat(ctx, "/home/alice/dst"); err != nil {
+		t.Fatalf("destination not restored: %v", err)
+	}
+}
+
+// A source the user may not even stat is answered 403, not 500.
+func TestCopyMoveGuardHandlerPermissionDenied(t *testing.T) {
+	mem := webdav.NewMemFS()
+	if err := mem.Mkdir(t.Context(), "/secret", 0755); err != nil {
+		t.Fatal(err)
+	}
+	fs := permissionFs{FileSystem: mem, user: &user.User{Username: "u", Uid: 1000}, home: "/"}
+	h := copyMoveGuardHandler{fs: fs, next: &webdav.Handler{FileSystem: fs, LockSystem: webdav.NewMemLS()}}
+	req := httptest.NewRequest("MOVE", "http://x/secret", nil)
+	req.Header.Set("Destination", "http://x/moved")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want 403", w.Code)
+	}
 }

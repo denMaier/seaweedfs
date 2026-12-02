@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,29 +41,62 @@ const (
 // serves it from a view of the filer confined to the user's HomeDir, with the
 // user's Permissions enforced. The underlying file system (and its chunk
 // cache and filer client) and the lock system are shared by all users.
+//
+// HomeDir and Permissions are absolute filer paths, as for SFTP, so one
+// users.json means the same to both. root is the whole filer; confine is
+// -filer.path, and a user whose home lies outside it is refused.
 type webDavUserHandler struct {
-	root  webdav.FileSystem
-	store WebDavUserStore
-	build func(webdav.FileSystem, webdav.LockSystem) http.Handler
-	locks webdav.LockSystem
+	root    webdav.FileSystem
+	confine string
+	store   WebDavUserStore
+	build   func(webdav.FileSystem, webdav.LockSystem) http.Handler
+	locks   webdav.LockSystem
 	// lockKey signs lock tokens so a user can only present their own
 	lockKey []byte
 
 	mu          sync.Mutex
 	credentials map[[sha256.Size]byte]time.Time // verified credential -> expiry
+	generation  uint64                          // bumped by Reload
 	homes       sync.Map                        // home dirs already ensured
 }
 
-func newWebDavUserHandler(root webdav.FileSystem, store WebDavUserStore, build func(webdav.FileSystem, webdav.LockSystem) http.Handler) *webDavUserHandler {
+func newWebDavUserHandler(root webdav.FileSystem, confine string, store WebDavUserStore, build func(webdav.FileSystem, webdav.LockSystem) http.Handler) *webDavUserHandler {
 	lockKey := make([]byte, 32)
 	rand.Read(lockKey) // never fails, see crypto/rand
-	return &webDavUserHandler{
+	h := &webDavUserHandler{
 		root:        root,
+		confine:     path.Clean("/" + confine),
 		store:       store,
 		build:       build,
 		locks:       webdav.NewMemLS(),
 		lockKey:     lockKey,
 		credentials: make(map[[sha256.Size]byte]time.Time),
+	}
+	h.warnUid0()
+	return h
+}
+
+// isWebDavSuperuser reports whether u bypasses Permissions. Only the "root"
+// account does: users.json entries without a Uid decode as Uid 0, which the
+// SFTP server treats as a superuser, and that must not open up WebDAV.
+func isWebDavSuperuser(u *user.User) bool {
+	return u.Username == "root"
+}
+
+// warnUid0 logs the users SFTP treats as superusers but WebDAV does not.
+func (h *webDavUserHandler) warnUid0() {
+	lister, ok := h.store.(interface{ ListUsers() ([]string, error) })
+	if !ok {
+		return
+	}
+	names, err := lister.ListUsers()
+	if err != nil {
+		return
+	}
+	for _, name := range names {
+		if u, err := h.store.GetUser(name); err == nil && u.Uid == 0 && !isWebDavSuperuser(u) {
+			glog.Warningf("webdav: user %s has Uid 0; WebDAV enforces its Permissions, SFTP does not", name)
+		}
 	}
 }
 
@@ -78,8 +112,10 @@ func (h *webDavUserHandler) Reload() {
 	}
 	h.mu.Lock()
 	clear(h.credentials)
+	h.generation++
 	h.mu.Unlock()
 	h.homes.Clear()
+	h.warnUid0()
 }
 
 func (h *webDavUserHandler) authenticate(username, password string) bool {
@@ -91,6 +127,7 @@ func (h *webDavUserHandler) authenticate(username, password string) bool {
 
 	h.mu.Lock()
 	expiry, hit := h.credentials[key]
+	generation := h.generation
 	h.mu.Unlock()
 	if hit && now.Before(expiry) {
 		return true
@@ -102,10 +139,13 @@ func (h *webDavUserHandler) authenticate(username, password string) bool {
 	}
 
 	h.mu.Lock()
-	if len(h.credentials) >= credentialCacheMaxSize {
-		clear(h.credentials)
+	// a Reload during the check may have changed the password: do not cache
+	if h.generation == generation {
+		if len(h.credentials) >= credentialCacheMaxSize {
+			clear(h.credentials)
+		}
+		h.credentials[key] = now.Add(credentialCacheTTL)
 	}
-	h.credentials[key] = now.Add(credentialCacheTTL)
 	h.mu.Unlock()
 	return true
 }
@@ -128,13 +168,18 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	home := userHome(u)
+	if !user.PathWithin(h.confine, home) {
+		glog.Warningf("webdav: user %s has home %s outside -filer.path %s", username, home, h.confine)
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
 	if err := h.ensureHome(r.Context(), home); err != nil {
 		glog.Errorf("webdav: create home %s for user %s: %v", home, username, err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 
-	if !u.IsSuperuser() && !h.requestPermitted(u, home, r) {
+	if !isWebDavSuperuser(u) && !h.requestPermitted(u, home, r) {
 		glog.V(1).Infof("webdav: user %s denied %s %s", username, r.Method, r.URL.Path)
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
@@ -144,7 +189,7 @@ func (h *webDavUserHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if home != "/" {
 		fs = NewWrappedFs(fs, home)
 	}
-	if !u.IsSuperuser() {
+	if !isWebDavSuperuser(u) {
 		fs = permissionFs{FileSystem: fs, user: u, home: home}
 	}
 	ls := userLockSystem{LockSystem: h.locks, home: home, owner: username, key: h.lockKey}
@@ -165,14 +210,17 @@ func userHome(u *user.User) string {
 	return path.Clean("/" + u.HomeDir)
 }
 
-// ensureHome creates the home directory and any missing parents once per
-// process, as the SFTP server does on login.
+// ensureHome creates the home directory and any missing parents, as the
+// SFTP server does on login. A home seen before costs one Stat, so a home
+// removed later is created again.
 func (h *webDavUserHandler) ensureHome(ctx context.Context, home string) error {
 	if home == "/" {
 		return nil
 	}
 	if _, done := h.homes.Load(home); done {
-		return nil
+		if _, err := h.root.Stat(ctx, home); err == nil {
+			return nil
+		}
 	}
 	dir := ""
 	for _, part := range strings.Split(strings.TrimPrefix(home, "/"), "/") {
@@ -208,24 +256,52 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		if err != nil {
 			return true
 		}
-		return fi.IsDir() && u.HasPermission(target, user.PermRead, true)
+		if fi.IsDir() {
+			return u.HasPermission(target, user.PermRead, true)
+		}
+		// a file in a listed directory has properties, not readable content
+		return r.Method == "PROPFIND" && listedByParent(u, target)
 	case http.MethodPut, "PROPPATCH", "LOCK":
 		return u.HasPermission(target, user.PermWrite, false)
 	case http.MethodDelete:
-		return u.HasPermission(target, user.PermDelete, false)
+		return u.HasPermission(target, user.PermDelete, false) && subtreeGrants(u, target, user.PermDelete)
 	case "MKCOL":
 		return u.HasPermission(path.Dir(target), user.PermMkdir, true)
 	case "MOVE", "COPY":
-		if r.Method == "MOVE" && !u.HasPermission(target, user.PermDelete, false) {
+		if r.Method == "MOVE" && !(u.HasPermission(target, user.PermDelete, false) && subtreeGrants(u, target, user.PermDelete)) {
+			return false
+		}
+		// a copy reads every file below the source
+		if r.Method == "COPY" && !(u.HasPermission(target, user.PermRead, false) && subtreeGrants(u, target, user.PermRead)) {
 			return false
 		}
 		dst, err := url.Parse(r.Header.Get("Destination"))
 		if err != nil || dst.Path == "" {
 			return true // malformed: let the webdav handler answer 400
 		}
-		return u.HasPermission(absPath(home, dst.Path), user.PermWrite, false)
+		dstPath := absPath(home, dst.Path)
+		return u.HasPermission(dstPath, user.PermWrite, false) && subtreeGrants(u, dstPath, user.PermWrite)
 	}
 	return true
+}
+
+// subtreeGrants reports whether every Permissions entry strictly below name
+// grants perm. A recursive DELETE, MOVE or COPY acts on the whole subtree,
+// where an entry may be more restrictive than the one governing name.
+func subtreeGrants(u *user.User, name, perm string) bool {
+	for p := range u.Permissions {
+		p = path.Clean(p)
+		if p != name && user.PathWithin(name, p) && !u.HasPermission(p, perm, false) {
+			return false
+		}
+	}
+	return true
+}
+
+// listedByParent reports whether name's directory grants list (or read), so
+// name itself may be seen in a listing.
+func listedByParent(u *user.User, name string) bool {
+	return u.HasPermission(path.Dir(name), user.PermRead, true)
 }
 
 // permissionFs enforces a user's explicit Permissions on every file system
@@ -266,43 +342,106 @@ func (p permissionFs) Mkdir(ctx context.Context, name string, perm os.FileMode) 
 
 const writeFlags = os.O_WRONLY | os.O_RDWR | os.O_CREATE | os.O_TRUNC | os.O_APPEND
 
+func (p permissionFs) listed(name string) bool {
+	return listedByParent(p.user, absPath(p.home, name))
+}
+
 func (p permissionFs) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	if flag&writeFlags != 0 {
 		if !p.allowed(name, user.PermWrite, false) {
 			return nil, denied("open", name)
 		}
 	} else if !p.readable(ctx, name) {
-		return nil, denied("open", name)
+		// PROPFIND opens every entry it lists for its properties
+		if !p.listed(name) {
+			return nil, denied("open", name)
+		}
+		f, err := p.FileSystem.OpenFile(ctx, name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return listedFile{File: f, name: name}, nil
 	}
 	return p.FileSystem.OpenFile(ctx, name, flag, perm)
 }
 
 func (p permissionFs) RemoveAll(ctx context.Context, name string) error {
-	if !p.allowed(name, user.PermDelete, false) {
+	if !p.allowed(name, user.PermDelete, false) || !subtreeGrants(p.user, absPath(p.home, name), user.PermDelete) {
 		return denied("remove", name)
 	}
 	return p.FileSystem.RemoveAll(ctx, name)
 }
 
+func (p permissionFs) renameAllowed(oldName, newName string) bool {
+	return p.allowed(oldName, user.PermDelete, false) && subtreeGrants(p.user, absPath(p.home, oldName), user.PermDelete) &&
+		p.allowed(newName, user.PermWrite, false) && subtreeGrants(p.user, absPath(p.home, newName), user.PermWrite)
+}
+
 func (p permissionFs) Rename(ctx context.Context, oldName, newName string) error {
-	if !p.allowed(oldName, user.PermDelete, false) || !p.allowed(newName, user.PermWrite, false) {
+	if !p.renameAllowed(oldName, newName) {
 		return denied("rename", oldName)
 	}
 	return p.FileSystem.Rename(ctx, oldName, newName)
 }
 
-// Stat is allowed with read (or list, on a directory) or write permission:
-// x/net/webdav stats a resource right after writing it, so a write-only
-// drop box would otherwise fail every upload.
+func (p permissionFs) renameNoReplace(ctx context.Context, oldName, newName string) error {
+	if !p.renameAllowed(oldName, newName) {
+		return denied("rename", oldName)
+	}
+	return renameNoReplace(ctx, p.FileSystem, oldName, newName)
+}
+
+// Stat is allowed with read (or list, on a directory), write or delete
+// permission, or when the parent directory is listed: x/net/webdav stats a
+// resource before deleting it and right after writing it, so a delete-only
+// or write-only drop box would otherwise fail.
 func (p permissionFs) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	fi, err := p.FileSystem.Stat(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if p.allowed(name, user.PermRead, fi.IsDir()) || p.allowed(name, user.PermWrite, false) {
+	if p.allowed(name, user.PermRead, fi.IsDir()) || p.allowed(name, user.PermWrite, false) ||
+		p.allowed(name, user.PermDelete, false) || p.listed(name) {
 		return fi, nil
 	}
 	return nil, denied("stat", name)
+}
+
+// listedFile is an entry the user may see in a listing but not read: it
+// serves properties only.
+type listedFile struct {
+	webdav.File
+	name string
+}
+
+func (f listedFile) Read([]byte) (int, error) { return 0, denied("read", f.name) }
+
+func (f listedFile) Readdir(int) ([]os.FileInfo, error) { return nil, denied("readdir", f.name) }
+
+func (f listedFile) Stat() (os.FileInfo, error) {
+	fi, err := f.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return listedInfo{FileInfo: fi}, nil
+}
+
+// listedInfo names a content type from the extension, so PROPFIND does not
+// sniff the content it may not read.
+type listedInfo struct{ os.FileInfo }
+
+func (i listedInfo) ContentType(context.Context) (string, error) {
+	if t := mime.TypeByExtension(path.Ext(i.Name())); t != "" {
+		return t, nil
+	}
+	return "application/octet-stream", nil
+}
+
+func (i listedInfo) ETag(ctx context.Context) (string, error) {
+	if e, ok := i.FileInfo.(webdav.ETager); ok {
+		return e.ETag(ctx)
+	}
+	return "", webdav.ErrNotImplemented
 }
 
 // userLockSystem shares one lock table between users, keyed by absolute filer

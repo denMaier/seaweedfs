@@ -68,6 +68,7 @@ func max(x, y int64) int64 {
 func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 
 	fs, _ := NewWebDavFileSystem(option)
+	filerFs := fs
 
 	// Fix no set filer.path , accessing "/" returns "//"
 	if option.FilerRootPath == "/" {
@@ -82,7 +83,9 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 	var users *webDavUserHandler
 	if option.UserStore != nil {
 		// per-user accounts, homes and permissions; supersedes BasicAuth
-		users = newWebDavUserHandler(fs, option.UserStore, newWebDavHandler)
+		// homes and permissions are absolute filer paths, as for SFTP;
+		// -filer.path bounds where homes may lie
+		users = newWebDavUserHandler(filerFs, option.FilerRootPath, option.UserStore, newWebDavHandler)
 		handler = users
 	} else {
 		handler = newWebDavHandler(fs, webdav.NewMemLS())
@@ -245,15 +248,7 @@ func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newNam
 		defer cancel()
 		// newName may have been claimed while the target was parked; the
 		// restore must refuse to replace it rather than clobber new data
-		var backErr error
-		if nrf, ok := fs.(interface {
-			rename(context.Context, string, string, bool) error
-		}); ok {
-			backErr = nrf.rename(restoreCtx, spare, newName, true)
-		} else {
-			backErr = fs.Rename(restoreCtx, spare, newName)
-		}
-		if backErr != nil {
+		if backErr := renameNoReplace(restoreCtx, fs, spare, newName); backErr != nil {
 			glog.WarningfCtx(restoreCtx, "restore moved-aside %s to %s: %v", spare, newName, backErr)
 		}
 		return err
@@ -273,6 +268,22 @@ func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newNam
 	// parked sibling for recovery instead of leaving it hidden
 	glog.WarningfCtx(cleanupCtx, "moved-aside %s remains parked after failed removes: %v", spare, removeErr)
 	return nil
+}
+
+// noReplaceRenamer is a file system that can rename without replacing an
+// existing target. File system wrappers forward it so renameOverTarget's
+// restore keeps that guarantee through them.
+type noReplaceRenamer interface {
+	renameNoReplace(ctx context.Context, oldName, newName string) error
+}
+
+// renameNoReplace renames without replacing newName when fs supports it, and
+// falls back to a plain Rename otherwise.
+func renameNoReplace(ctx context.Context, fs webdav.FileSystem, oldName, newName string) error {
+	if r, ok := fs.(noReplaceRenamer); ok {
+		return r.renameNoReplace(ctx, oldName, newName)
+	}
+	return fs.Rename(ctx, oldName, newName)
 }
 
 // nonEmptyDir reports whether a collection holds entries: the rename below
@@ -350,6 +361,8 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			if os.IsNotExist(err) {
 				w.WriteHeader(http.StatusNotFound)
+			} else if errors.Is(err, os.ErrPermission) {
+				w.WriteHeader(http.StatusForbidden)
 			} else {
 				w.WriteHeader(http.StatusInternalServerError)
 			}
@@ -699,6 +712,10 @@ func (fs *WebDavFileSystem) RemoveAll(ctx context.Context, name string) error {
 
 func (fs *WebDavFileSystem) Rename(ctx context.Context, oldName, newName string) error {
 	return fs.rename(ctx, oldName, newName, false)
+}
+
+func (fs *WebDavFileSystem) renameNoReplace(ctx context.Context, oldName, newName string) error {
+	return fs.rename(ctx, oldName, newName, true)
 }
 
 func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string, failIfExists bool) error {
