@@ -850,3 +850,22 @@ func TestWebDavUserRefusedMoveDoesNotPark(t *testing.T) {
 		t.Fatalf("refused MOVE renamed: %v", calls)
 	}
 }
+
+// A lookup error in the read preflight denies; only a missing target is
+// left to the handler's 404.
+func TestWebDavUserReadCheckFailsClosed(t *testing.T) {
+	f := newWebDavUserFixture(t, []*user.User{
+		{Username: "l", Password: "l", HomeDir: "/home/a", Uid: 1000, Permissions: map[string][]string{
+			"/home/a": {user.PermList},
+		}},
+	})
+	if err := os.MkdirAll(filepath.Join(f.root, "home/a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "home/a/doc.txt"), []byte("secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.handler.root = flakyStatFS{FileSystem: f.handler.root, name: "/home/a/doc.txt", failed: new(atomic.Bool)}
+	f.expect(http.StatusForbidden, "l", "l", http.MethodGet, "/doc.txt", "", nil)
+	f.expect(http.StatusNotFound, "l", "l", http.MethodGet, "/missing.txt", "", nil)
+}

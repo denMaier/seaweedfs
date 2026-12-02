@@ -291,7 +291,7 @@ func (h *webDavUserHandler) requestPermitted(u *user.User, home string, r *http.
 		// to the handler's 404
 		fi, err := h.root.Stat(r.Context(), target)
 		if err != nil {
-			return true
+			return errors.Is(err, os.ErrNotExist)
 		}
 		if fi.IsDir() {
 			return u.HasPermission(target, user.PermRead, true)
