@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -56,8 +57,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.ENOENT
 	}
 
-	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
-
 	tsNs := time.Now().UnixNano()
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
@@ -67,6 +66,13 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	if entry == nil {
 		return 0, fuse.OK
 	}
+	// Plain bytes among an S3 object's ciphertext corrupt it, and the
+	// object keeps its key metadata, so S3 would decrypt them into garbage.
+	// A truncate to zero first clears the encryption and lets writes in.
+	if entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
+	}
+	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
 
 	// The bytes the filer kept inside the entry, as a write before this one.
 	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {

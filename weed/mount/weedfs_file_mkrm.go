@@ -178,9 +178,15 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 		entry = fileHandle.GetEntry().GetEntry()
 	}
+	// As Open: after the truncate, which drops an encryption with the content.
+	openFlags, _, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
+	if sseStatus != fuse.OK {
+		wfs.ReleaseHandle(openFh)
+		return sseStatus
+	}
 	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
-	out.OpenFlags = 0
+	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }
