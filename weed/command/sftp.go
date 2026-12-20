@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
@@ -44,6 +45,7 @@ type SftpOptions struct {
 	metricsHttpPort       *int
 	metricsHttpIp         *string
 	localSocket           *string
+	sse                   *bool
 	stdio                 bool
 }
 
@@ -66,6 +68,11 @@ sshd authenticates, and the session belongs to the logged-in OS user. With
 -userStoreFile that user must be in the store, which the user must be able to
 read (keep passwords and keys out of it), and its home and permissions apply;
 without a store the session can reach the whole filer.
+
+With -sse, SFTP decrypts objects S3 stored with SSE-S3, using the s3.sse.kek
+or s3.sse.key of security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). As the
+sftp Subsystem the logged-in OS user must be able to read that key, so use
+-sse there only for users who cannot run their own commands.
 	`,
 }
 
@@ -91,6 +98,7 @@ func init() {
 	sftpOptionsStandalone.metricsHttpPort = cmdSftp.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	sftpOptionsStandalone.metricsHttpIp = cmdSftp.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	sftpOptionsStandalone.localSocket = cmdSftp.Flag.String("localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
+	sftpOptionsStandalone.sse = cmdSftp.Flag.Bool("sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects stay refused, and so do writes into encrypted objects")
 }
 
 // stdioFilerWait bounds how long an sshd subsystem session waits for the filer.
@@ -140,6 +148,20 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	util.SetOutboundLocalIP(*sftpOpt.bindIp)
 	filerAddress := pb.ServerAddress(*sftpOpt.filer)
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
+
+	sse := sftpOpt.sse != nil && *sftpOpt.sse
+	if sse {
+		// fail closed: without its own key, SSE-S3 objects stay refused
+		// rather than read with a KEK S3 in this process may have loaded
+		if err := s3_sse.Initialize(s3_sse.InitOptions{}); err != nil {
+			if sftpOpt.stdio {
+				glog.Errorf("sftp subsystem: -sse: %v", err)
+				SetCommandExitStatus(1)
+				return true
+			}
+			glog.Fatalf("SFTP -sse: %v", err)
+		}
+	}
 
 	// Load JWT configuration for filer signing
 	v := util.GetViper()
@@ -201,6 +223,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			FilerSigningKey:          []byte(filerSigningKey),
 			FilerSigningExpiresAfter: filerSigningExpiresAfter,
 			BucketsDir:               bucketsDir,
+			SSE:                      sse,
 		}); err != nil {
 			glog.Errorf("sftp subsystem: %v", err)
 			SetCommandExitStatus(1)
@@ -235,6 +258,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		FilerSigningKey:          []byte(filerSigningKey),
 		FilerSigningExpiresAfter: filerSigningExpiresAfter,
 		BucketsDir:               bucketsDir,
+		SSE:                      sse,
 	})
 
 	// Register reload hook for HUP signal

@@ -282,6 +282,7 @@ func init() {
 	filerWebDavOptions.maxMB = cmdFiler.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	filerWebDavOptions.filerRootPath = cmdFiler.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	filerWebDavOptions.idleTimeout = cmdFiler.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
+	filerWebDavOptions.sse = cmdFiler.Flag.Bool("webdav.sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects, and COPY of encrypted objects, stay refused")
 
 	// start iam on filer
 	filerStartIam = cmdFiler.Flag.Bool("iam", false, "whether to start IAM service")
@@ -306,6 +307,7 @@ func init() {
 	filerSftpOptions.dataCenter = cmdFiler.Flag.String("sftp.dataCenter", "", "prefer to read and write to volumes in this data center")
 	filerSftpOptions.bindIp = cmdFiler.Flag.String("sftp.ip.bind", "", "ip address to bind to. If empty, default to same as -ip.bind option.")
 	filerSftpOptions.localSocket = cmdFiler.Flag.String("sftp.localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
+	filerSftpOptions.sse = cmdFiler.Flag.Bool("sftp.sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects stay refused, and so do writes into encrypted objects")
 }
 
 func filerLongDesc() string {

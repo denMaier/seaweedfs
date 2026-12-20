@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -38,6 +39,7 @@ type WebDavOption struct {
 	cacheSizeMB    *int64
 	maxMB          *int
 	idleTimeout    *int
+	sse            *bool
 	// shutdownCtx, when non-nil, tells startWebDav to gracefully shut down the
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
@@ -59,6 +61,7 @@ func init() {
 	webDavStandaloneOptions.maxMB = cmdWebDav.Flag.Int("maxMB", 4, "split files larger than the limit")
 	webDavStandaloneOptions.filerRootPath = cmdWebDav.Flag.String("filer.path", "/", "use this remote path from filer server")
 	webDavStandaloneOptions.idleTimeout = cmdWebDav.Flag.Int("idleTimeout", 10, "connection idle seconds")
+	webDavStandaloneOptions.sse = cmdWebDav.Flag.Bool("sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects, and COPY of encrypted objects, stay refused")
 }
 
 var cmdWebDav = &Command{
@@ -92,6 +95,15 @@ func (wo *WebDavOption) resolvePaths() {
 func (wo *WebDavOption) startWebDav() bool {
 
 	util.SetOutboundLocalIP(*wo.ipBind)
+
+	sse := wo.sse != nil && *wo.sse
+	if sse {
+		// fail closed: without its own key, SSE-S3 objects stay refused
+		// rather than read with a KEK S3 in this process may have loaded
+		if err := s3_sse.Initialize(s3_sse.InitOptions{}); err != nil {
+			glog.Fatalf("WebDAV -sse: %v", err)
+		}
+	}
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
@@ -151,6 +163,7 @@ func (wo *WebDavOption) startWebDav() bool {
 		CacheSizeMB:    *wo.cacheSizeMB,
 		MaxMB:          *wo.maxMB,
 		BasicAuth:      basicAuth,
+		SSE:            sse,
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)
