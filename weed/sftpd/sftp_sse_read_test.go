@@ -156,10 +156,9 @@ func TestSSES3RefusedWithoutSSE(t *testing.T) {
 	}
 }
 
-// -sse covers SSE-S3 reads only. SSE-KMS and SSE-C objects stay refused, and
-// so do writes that keep part of an SSE-S3 object and size changes: SFTP
-// does not encrypt what it writes yet, so they would replace the encrypted
-// object with plaintext.
+// -sse covers SSE-S3 only: SSE-KMS and SSE-C objects stay refused for reads,
+// partial edits and size changes, and non-zero Setstat size changes on SSE-S3
+// objects stay refused too.
 func TestSSEReadOnlyForSSES3(t *testing.T) {
 	ssetest.UseKEK(t)
 	rw := newRWTest(t, PermAll)
@@ -172,21 +171,12 @@ func TestSSEReadOnlyForSSES3(t *testing.T) {
 	}
 	rw.fake.mu.Unlock()
 	for _, name := range []string{"sse-kms.bin", "sse-c.bin"} {
-		if _, err := rw.client.Open("/b/" + name); !isOpUnsupported(err) {
-			t.Errorf("%s: open: %v, want OP_UNSUPPORTED", name, err)
-		}
-		var out bytes.Buffer
-		if err := rw.fs.execCommand(context.Background(), &out, "md5sum /b/"+name); !errors.Is(err, errEncryptedContent) {
-			t.Errorf("%s: md5sum = %v, want it refused", name, err)
-		}
-	}
-
-	for _, name := range []string{"single", "inline"} {
 		p := "/b/" + name
 		for _, c := range []struct {
 			what  string
 			flags int
 		}{
+			{"read", os.O_RDONLY},
 			{"read-write", os.O_RDWR},
 			{"write without truncate", os.O_WRONLY},
 			{"append", os.O_WRONLY | os.O_APPEND},
@@ -201,14 +191,25 @@ func TestSSEReadOnlyForSSES3(t *testing.T) {
 		if err := rw.client.Truncate(p, 3); !isOpUnsupported(err) {
 			t.Errorf("%s: setstat size: %v, want OP_UNSUPPORTED", name, err)
 		}
+		var out bytes.Buffer
+		if err := rw.fs.execCommand(context.Background(), &out, "md5sum "+p); !errors.Is(err, errEncryptedContent) {
+			t.Errorf("%s: md5sum = %v, want it refused", name, err)
+		}
+	}
+
+	for _, name := range []string{"single", "inline"} {
+		p := "/b/" + name
+		if err := rw.client.Truncate(p, 3); !isOpUnsupported(err) {
+			t.Errorf("%s: setstat size: %v, want OP_UNSUPPORTED", name, err)
+		}
 		f, err := rw.client.Open(p)
 		if err != nil {
-			t.Fatalf("%s: open after refused writes: %v", name, err)
+			t.Fatalf("%s: open after refused truncate: %v", name, err)
 		}
 		got, err := io.ReadAll(f)
 		f.Close()
 		if err != nil || !bytes.Equal(got, plain[name]) {
-			t.Fatalf("%s: refused writes changed the object", name)
+			t.Fatalf("%s: refused truncate changed the object", name)
 		}
 	}
 	if got := rw.uploads(); len(got) != 0 {

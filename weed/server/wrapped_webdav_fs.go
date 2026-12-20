@@ -6,6 +6,8 @@ import (
 	"path"
 
 	"golang.org/x/net/webdav"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 type wrappedFs struct {
@@ -60,4 +62,12 @@ func (w wrappedFs) Rename(ctx context.Context, oldName, newName string) error {
 func (w wrappedFs) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	name = w.confine(name)
 	return w.FileSystem.Stat(ctx, name)
+}
+
+func (w wrappedFs) checkWriteEncryption(ctx context.Context, name string) (filer_pb.SSEType, error) {
+	name = w.confine(name)
+	if checker, ok := w.FileSystem.(writeEncryptionChecker); ok {
+		return checker.checkWriteEncryption(ctx, name)
+	}
+	return filer_pb.SSEType_NONE, nil
 }

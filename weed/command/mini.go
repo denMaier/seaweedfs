@@ -637,7 +637,7 @@ func initMiniWebDAVFlags() {
 	miniWebDavOptions.maxMB = cmdMini.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	miniWebDavOptions.filerRootPath = cmdMini.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	miniWebDavOptions.idleTimeout = cmdMini.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
-	miniWebDavOptions.sse = cmdMini.Flag.Bool("webdav.sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects, and COPY of encrypted objects, stay refused")
+	miniWebDavOptions.sse = cmdMini.Flag.Bool("webdav.sse", false, "enable SSE-S3 reads, writes into AES256 default-encrypted buckets, and COPY; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects and SSE-KMS default buckets stay refused")
 	miniWebDavAllowInsecureBind = cmdMini.Flag.Bool("webdav.allowInsecureBind", true, "INSECURE: allow WebDAV without [webdav.basic_auth] to bind to -ip.bind; set to false to keep it on loopback")
 }
 

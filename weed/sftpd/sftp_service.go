@@ -67,9 +67,12 @@ type SFTPServiceOptions struct {
 	FilerSigningExpiresAfter int    // JWT token expiration time in seconds
 
 	BucketsDir string // S3 buckets folder on the filer
+	Cipher     bool   // encrypt volume chunks (-encryptVolumeData on filer)
+	MaxMB      int    // max chunk size in MiB for direct chunked uploads (default 4)
 
-	// SSE serves the plaintext of SSE-S3 objects. The caller has set up the
-	// KEK with s3_sse.Initialize; SSE-KMS and SSE-C objects stay refused.
+	// SSE enables SSE-S3 reads and encrypting writes into AES256
+	// default-encrypted buckets. The caller has set up the KEK with
+	// s3_sse.Initialize; SSE-KMS and SSE-C objects stay refused.
 	SSE bool
 }
 
@@ -235,6 +238,8 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 	)
 	userFs.downloads = s.downloads
 	userFs.sseEnabled = s.options.SSE
+	userFs.cipher = s.options.Cipher
+	userFs.maxMB = s.options.MaxMB
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {

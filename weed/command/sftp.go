@@ -69,10 +69,12 @@ sshd authenticates, and the session belongs to the logged-in OS user. With
 read (keep passwords and keys out of it), and its home and permissions apply;
 without a store the session can reach the whole filer.
 
-With -sse, SFTP decrypts objects S3 stored with SSE-S3, using the s3.sse.kek
-or s3.sse.key of security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). As the
-sftp Subsystem the logged-in OS user must be able to read that key, so use
--sse there only for users who cannot run their own commands.
+With -sse, SFTP decrypts objects S3 stored with SSE-S3 and encrypts writes
+into AES256 default-encrypted buckets (and partial edits of SSE-S3 objects),
+using the s3.sse.kek or s3.sse.key of security.toml (or WEED_S3_SSE_KEK /
+WEED_S3_SSE_KEY). As the sftp Subsystem the logged-in OS user must be able
+to read that key, so use -sse there only for users who cannot run their own
+commands.
 	`,
 }
 
@@ -98,7 +100,7 @@ func init() {
 	sftpOptionsStandalone.metricsHttpPort = cmdSftp.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	sftpOptionsStandalone.metricsHttpIp = cmdSftp.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	sftpOptionsStandalone.localSocket = cmdSftp.Flag.String("localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
-	sftpOptionsStandalone.sse = cmdSftp.Flag.Bool("sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects stay refused, and so do writes into encrypted objects")
+	sftpOptionsStandalone.sse = cmdSftp.Flag.Bool("sse", false, "enable SSE-S3 reads and writes into AES256 default-encrypted buckets; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects and SSE-KMS default buckets stay refused")
 }
 
 // stdioFilerWait bounds how long an sshd subsystem session waits for the filer.
@@ -169,12 +171,14 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	v.SetDefault("jwt.filer_signing.expires_after_seconds", 600)
 	filerSigningExpiresAfter := v.GetInt("jwt.filer_signing.expires_after_seconds")
 
-	// metrics read from the filer
+	// metrics and storage config read from the filer
 	var metricsAddress string
 	var metricsIntervalSec int
 	var bucketsDir string
 	var filerGroup string
 	var digest string
+	var cipher bool
+	var maxMB int
 
 	// Connect to the filer service and try to retrieve basic configuration.
 	// The listener waits for the filer; a subsystem session is one login, so it
@@ -196,6 +200,8 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			bucketsDir = resp.DirBuckets
 			filerGroup = resp.FilerGroup
 			digest = resp.Digest
+			cipher = resp.Cipher
+			maxMB = int(resp.MaxMb)
 			glog.V(0).Infof("SFTP read filer configuration, using filer at: %s", filerAddress)
 			return nil
 		})
@@ -213,6 +219,12 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		}
 	}
 	adoptFilerDigest(*sftpOpt.filer, digest)
+	if bucketsDir == "" {
+		bucketsDir = "/buckets"
+	}
+	if maxMB <= 0 {
+		maxMB = 4
+	}
 
 	if stdio {
 		if err := sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
@@ -223,6 +235,8 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			FilerSigningKey:          []byte(filerSigningKey),
 			FilerSigningExpiresAfter: filerSigningExpiresAfter,
 			BucketsDir:               bucketsDir,
+			Cipher:                   cipher,
+			MaxMB:                    maxMB,
 			SSE:                      sse,
 		}); err != nil {
 			glog.Errorf("sftp subsystem: %v", err)
@@ -258,6 +272,8 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		FilerSigningKey:          []byte(filerSigningKey),
 		FilerSigningExpiresAfter: filerSigningExpiresAfter,
 		BucketsDir:               bucketsDir,
+		Cipher:                   cipher,
+		MaxMB:                    maxMB,
 		SSE:                      sse,
 	})
 

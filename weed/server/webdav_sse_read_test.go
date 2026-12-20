@@ -126,8 +126,8 @@ func TestWebDavSSES3Reads(t *testing.T) {
 	}
 }
 
-// -sse covers SSE-S3 reads only: SSE-KMS and SSE-C objects answer 403, and a
-// COPY of an SSE-S3 object too, as WebDAV would store the copy unencrypted.
+// -sse covers SSE-S3 only: SSE-KMS and SSE-C objects stay refused for GET,
+// HEAD and COPY, and a collection holding them cannot be copied.
 func TestWebDavSSEReadOnlyForSSES3(t *testing.T) {
 	ssetest.UseKEK(t)
 	d := newDavSSES3Test(t, true)
@@ -137,37 +137,44 @@ func TestWebDavSSEReadOnlyForSSES3(t *testing.T) {
 				t.Errorf("%s %s = %d, want 403", method, name, rec.Code)
 			}
 		}
-	}
-	for p := range d.plain {
 		for _, dst := range []string{"/buckets/b/copy", "/buckets/b/plain.txt"} {
-			if rec := d.serve("COPY", p, map[string]string{"Destination": "http://x" + dst}); rec.Code != http.StatusForbidden {
-				t.Errorf("COPY %s to %s = %d, want 403", p, dst, rec.Code)
+			if rec := d.serve("COPY", "/buckets/b/"+name, map[string]string{"Destination": "http://x" + dst}); rec.Code != http.StatusForbidden {
+				t.Errorf("COPY %s to %s = %d, want 403", name, dst, rec.Code)
 			}
 		}
 	}
 	if rec := d.serve("COPY", "/buckets/b", map[string]string{"Destination": "http://x/buckets/c"}); rec.Code != http.StatusForbidden {
-		t.Errorf("COPY of a collection holding SSE-S3 objects = %d, want 403", rec.Code)
+		t.Errorf("COPY of a collection holding SSE-KMS/SSE-C objects = %d, want 403", rec.Code)
 	}
 	if deletes, _, creates := d.fake.counts(); deletes != 0 || creates != 0 {
 		t.Fatalf("refused COPY requests: %d deletes, %d creates", deletes, creates)
 	}
 }
 
-// A COPY's read refuses an encrypted source even when the COPY found it
-// plain: S3 may have replaced it since.
-func TestWebDavCopyReadRefusesSSES3Source(t *testing.T) {
+// A COPY's read still refuses SSE-KMS/SSE-C sources (or SSE-S3 when -sse is
+// off) even if S3 replaced a plain source after the COPY guard ran.
+func TestWebDavCopyReadRefusesUnreadableSource(t *testing.T) {
 	ssetest.UseKEK(t)
 	d := newDavSSES3Test(t, true)
 	fs := newTestDavFS(t, sseVolumeFiler{storingFiler{d.fake}, ""})
 	fs.option.SSE = true
 	ctx := context.WithValue(context.Background(), putOutcomeKey{}, &putOutcome{copying: true})
-	f := &WebDavFile{fs: fs, name: "/buckets/b/inline.txt", ctx: ctx}
-	if n, err := f.Read(make([]byte, 16)); n != 0 || !errors.Is(err, errEncryptedContent) {
-		t.Fatalf("COPY read of an SSE-S3 source = %d, %v, want errEncryptedContent", n, err)
+	for _, name := range []string{"sse-kms", "sse-c.bin"} {
+		f := &WebDavFile{fs: fs, name: "/buckets/b/" + name, ctx: ctx}
+		if n, err := f.Read(make([]byte, 16)); n != 0 || !errors.Is(err, errEncryptedContent) {
+			t.Fatalf("COPY read of %s = %d, %v, want errEncryptedContent", name, n, err)
+		}
 	}
-	f = &WebDavFile{fs: fs, name: "/buckets/b/inline.txt", ctx: context.Background()}
+	// With -sse enabled, COPY can read an SSE-S3 source as plaintext.
+	f := &WebDavFile{fs: fs, name: "/buckets/b/inline.txt", ctx: ctx}
 	if got, err := io.ReadAll(f); err != nil || !bytes.Equal(got, d.plain["/buckets/b/inline.txt"]) {
-		t.Fatalf("plain read = %q, %v", got, err)
+		t.Fatalf("COPY read of SSE-S3 with -sse = %q, %v", got, err)
+	}
+	// Without -sse, COPY refuses SSE-S3 sources too.
+	fs.option.SSE = false
+	f = &WebDavFile{fs: fs, name: "/buckets/b/inline.txt", ctx: ctx}
+	if n, err := f.Read(make([]byte, 16)); n != 0 || !errors.Is(err, errEncryptedContent) {
+		t.Fatalf("COPY read of SSE-S3 without -sse = %d, %v, want errEncryptedContent", n, err)
 	}
 }
 

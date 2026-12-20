@@ -240,7 +240,7 @@ func init() {
 	sftpOptions.trustedUserCAKeysFile = cmdServer.Flag.String("sftp.trustedUserCAKeysFile", "", "path to a file with trusted user CA public keys (OpenSSH authorized_keys format); required when 'certificate' is in -sftp.authMethods")
 	sftpOptions.dataCenter = cmdServer.Flag.String("sftp.dataCenter", "", "prefer to read and write to volumes in this data center")
 	sftpOptions.localSocket = cmdServer.Flag.String("sftp.localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
-	sftpOptions.sse = cmdServer.Flag.Bool("sftp.sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects stay refused, and so do writes into encrypted objects")
+	sftpOptions.sse = cmdServer.Flag.Bool("sftp.sse", false, "enable SSE-S3 reads and writes into AES256 default-encrypted buckets; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects and SSE-KMS default buckets stay refused")
 	iamOptions.port = cmdServer.Flag.Int("iam.port", 8111, "iam server http listen port")
 	iamOptions.idleTimeout = cmdServer.Flag.Int("iam.idleTimeout", 10, "connection idle seconds")
 	iamOptions.selfServiceRequiresGrant = s3Options.iamSelfServiceRequiresGrant
@@ -256,7 +256,7 @@ func init() {
 	webdavOptions.maxMB = cmdServer.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	webdavOptions.filerRootPath = cmdServer.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	webdavOptions.idleTimeout = cmdServer.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
-	webdavOptions.sse = cmdServer.Flag.Bool("webdav.sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects, and COPY of encrypted objects, stay refused")
+	webdavOptions.sse = cmdServer.Flag.Bool("webdav.sse", false, "enable SSE-S3 reads, writes into AES256 default-encrypted buckets, and COPY; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects and SSE-KMS default buckets stay refused")
 
 	mqBrokerOptions.port = cmdServer.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
 	mqBrokerOptions.logFlushInterval = cmdServer.Flag.Int("mq.broker.logFlushInterval", defaultMqBrokerLogFlushInterval, "log buffer flush interval in seconds")

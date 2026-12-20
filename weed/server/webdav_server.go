@@ -57,9 +57,9 @@ type WebDavOption struct {
 	CacheSizeMB    int64
 	MaxMB          int
 	BasicAuth      *security.BasicAuth
-	// SSE serves the plaintext of SSE-S3 objects. The caller has set up the
-	// KEK with s3_sse.Initialize; SSE-KMS and SSE-C objects stay refused, and
-	// so does a COPY of any encrypted object.
+	// SSE enables SSE-S3 reads, writes into AES256 default-encrypted buckets,
+	// and COPY. The caller has set up the KEK with s3_sse.Initialize; SSE-KMS
+	// and SSE-C objects and SSE-KMS default buckets stay refused.
 	SSE bool
 }
 
@@ -152,6 +152,11 @@ type putOutcome struct {
 	noOverwrite bool
 	// sourceIsDir is what the COPY last found its source to be
 	sourceIsDir bool
+	// errStatus and errBody carry a specific HTTP error status from OpenFile
+	// (such as 403 for bucket default encryption refusal) past x/net/webdav's
+	// generic 404/405 mapping
+	errStatus int
+	errBody   string
 }
 
 // putBody records in its outcome a request body that ended early
@@ -194,11 +199,17 @@ func parseOCMtime(v string) int64 {
 // committed content's ETag
 type putOutcomeWriter struct {
 	http.ResponseWriter
-	outcome   *putOutcome
-	noContent bool
+	outcome     *putOutcome
+	noContent   bool
+	wroteCustom bool
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
+	if w.outcome.errStatus != 0 && code >= 400 {
+		w.wroteCustom = true
+		http.Error(w.ResponseWriter, w.outcome.errBody, w.outcome.errStatus)
+		return
+	}
 	// the X-OC-Mtime was applied when the entry was created or its content
 	// committed
 	if code == http.StatusCreated && w.outcome.mtime > 0 {
@@ -219,7 +230,7 @@ func (w *putOutcomeWriter) WriteHeader(code int) {
 }
 
 func (w *putOutcomeWriter) Write(b []byte) (int, error) {
-	if w.noContent {
+	if w.noContent || w.wroteCustom {
 		return len(b), nil
 	}
 	return w.ResponseWriter.Write(b)
@@ -580,6 +591,16 @@ type WebDavFileSystem struct {
 	readerCache *filer.ReaderCache
 	filerClient *wdclient.FilerClient
 	signature   int32
+	// chunkSizeBytes overrides option.MaxMB in tests to exercise multi-chunk
+	// flushes with small payloads.
+	chunkSizeBytes int
+}
+
+func (fs *WebDavFileSystem) writeBufferSize() int {
+	if fs.chunkSizeBytes > 0 {
+		return fs.chunkSizeBytes
+	}
+	return fs.option.MaxMB * 1024 * 1024
 }
 
 type FileInfo struct {
@@ -643,6 +664,7 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	plain            *s3_sse.ReaderAt // decrypts an SSE-S3 file, reading through reader
 	bufWriter        *buffered_writer.BufferedWriteCloser
+	sseWriter        *s3_sse.SSES3Writer // non-nil when encrypting writes with SSE-S3
 	ctx              context.Context
 	info             *FileInfo       // what OpenFile found, for DeadProps; nil for created files
 	created          bool            // this open created the entry, so a failed upload removes it
@@ -804,6 +826,21 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if strings.HasSuffix(fullFilePath, "/") {
 			return nil, os.ErrInvalid
 		}
+		// Fail closed on bucket default encryption BEFORE any filer mutation
+		// (creating placeholder entries or starting a replace).
+		sseType, err := fs.checkWriteEncryption(ctx, fullFilePath)
+		if err != nil {
+			recordPutError(ctx, err)
+			return nil, err
+		}
+		var sseWriter *s3_sse.SSES3Writer
+		if sseType == filer_pb.SSEType_SSE_S3 {
+			sseWriter, err = s3_sse.NewSSES3Writer()
+			if err != nil {
+				recordPutError(ctx, err)
+				return nil, err
+			}
+		}
 		dir, name := util.FullPath(fullFilePath).DirAndName()
 		if err := fs.checkParentDir(ctx, dir); err != nil {
 			return nil, err
@@ -838,10 +875,21 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 				fs:        fs,
 				name:      fullFilePath,
 				entry:     entry,
-				bufWriter: buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
+				bufWriter: buffered_writer.NewBufferedWriteCloser(fs.writeBufferSize()),
+				sseWriter: sseWriter,
 				ctx:       ctx,
 				replacing: true,
 			}, nil
+		}
+
+		// Stamp valid 0-byte SSE-S3 markers on the placeholder so a 0-byte
+		// PUT (where Write is never called) commits a valid encrypted object
+		// and no plaintext entry ever exists in an AES256 bucket.
+		if sseWriter != nil {
+			if err := sseWriter.StampEntry(entry, nil); err != nil {
+				recordPutError(ctx, err)
+				return nil, err
+			}
 		}
 
 		var resp *filer_pb.CreateEntryResponse
@@ -880,7 +928,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			fs:          fs,
 			name:        fullFilePath,
 			isDirectory: false,
-			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
+			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.writeBufferSize()),
+			sseWriter:   sseWriter,
 			ctx:         ctx,
 			created:     true,
 			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
@@ -894,6 +943,22 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			f.placeholder = proto.Clone(stored).(*filer_pb.Entry)
 		}
 		return f, nil
+	}
+
+	var sseWriter *s3_sse.SSES3Writer
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC|os.O_APPEND) != 0 {
+		sseType, err := fs.checkWriteEncryption(ctx, fullFilePath)
+		if err != nil {
+			recordPutError(ctx, err)
+			return nil, err
+		}
+		if sseType == filer_pb.SSEType_SSE_S3 {
+			sseWriter, err = s3_sse.NewSSES3Writer()
+			if err != nil {
+				recordPutError(ctx, err)
+				return nil, err
+			}
+		}
 	}
 
 	fi, err := fs.stat(ctx, fullFilePath)
@@ -912,7 +977,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		fs:          fs,
 		name:        fullFilePath,
 		isDirectory: false,
-		bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
+		bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.writeBufferSize()),
+		sseWriter:   sseWriter,
 		ctx:         ctx,
 		info:        info,
 	}, nil
@@ -1228,9 +1294,30 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 	if f.bufWriter.FlushFunc == nil {
 		f.bufWriter.FlushFunc = func(data []byte, offset int64) (flushErr error) {
+			if f.sseWriter != nil && len(data) == 0 {
+				return nil
+			}
 
 			var chunk *filer_pb.FileChunk
-			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
+			if f.sseWriter != nil {
+				encReader, chunkKey, encErr := f.sseWriter.EncryptChunk(util.NewBytesReader(data))
+				if encErr != nil {
+					flushErr = encErr
+				} else {
+					chunk, flushErr = f.saveDataAsChunk(encReader, f.name, offset, time.Now().UnixNano(), uint64(len(data)))
+					if chunk != nil {
+						f.saved = append(f.saved, chunk)
+					}
+					if flushErr == nil {
+						flushErr = f.sseWriter.StampChunk(chunk, chunkKey)
+					}
+				}
+			} else {
+				chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
+				if chunk != nil {
+					f.saved = append(f.saved, chunk)
+				}
+			}
 
 			if flushErr != nil {
 				if f.created {
@@ -1243,7 +1330,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 			f.entry.Content = nil
 			f.entry.Chunks = append(f.entry.GetChunks(), chunk)
-			f.saved = append(f.saved, chunk)
 
 			return flushErr
 		}
@@ -1281,9 +1367,16 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				return err
 			}
 
+			f.entry.Attributes.Mtime = putMtime(f.requestContext())
+			f.entry.Attributes.Md5 = f.contentMd5()
+			if f.sseWriter != nil {
+				if err := f.sseWriter.StampEntry(f.entry, f.entry.Attributes.Md5); err != nil {
+					f.fs.deleteChunks(append(f.saved, manifests...))
+					return err
+				}
+			}
+
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				f.entry.Attributes.Mtime = putMtime(f.requestContext())
-				f.entry.Attributes.Md5 = f.contentMd5()
 
 				if byCreate {
 					if f.createdEntry {
@@ -1586,14 +1679,8 @@ func (f *WebDavFile) loadEntry() (err error) {
 }
 
 // checkReadable refuses an encrypted file, except an SSE-S3 one with -sse.
-// A COPY reads no encrypted file at all, even one S3 wrote after the COPY
-// checked its source: it would store the plaintext as the copy.
 func (f *WebDavFile) checkReadable(entry *filer_pb.Entry) error {
-	t := sseTypeOf(entry)
-	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && outcome.copying && t != filer_pb.SSEType_NONE {
-		return errEncryptedContent
-	}
-	if !sseReadable(t, f.fs.sseEnabled()) {
+	if !sseReadable(sseTypeOf(entry), f.fs.sseEnabled()) {
 		return errEncryptedContent
 	}
 	return nil

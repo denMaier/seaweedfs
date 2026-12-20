@@ -23,6 +23,7 @@ import (
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
@@ -212,6 +213,17 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	} else if before == nil && !flags.Creat {
 		return nil, &os.PathError{Op: "open", Path: r.Filepath, Err: os.ErrNotExist}
 	}
+	// Fail closed on bucket default encryption BEFORE creating a temp file or
+	// an O_EXCL placeholder entry.
+	_, bucketSSE, err := fs.checkBucketWriteEncryption(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if !flags.Trunc && !exclusive && before != nil && before.SSEType() != filer_pb.SSEType_NONE {
+		if before.SSEType() != filer_pb.SSEType_SSE_S3 || !fs.sseEnabled || !s3_sse.GetSSES3KeyManager().IsConfigured() {
+			return nil, errEncryptedContent
+		}
+	}
 	// Create a temporary file to buffer writes
 	tmpFile, err := os.CreateTemp("", "sftp-upload-*")
 	if err != nil {
@@ -219,7 +231,7 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	}
 	// Take the name at open, so a concurrent exclusive create fails.
 	if exclusive {
-		if err := fs.createEmptyFile(absPath, r.Filepath); err != nil {
+		if err := fs.createEmptyFile(absPath, r.Filepath, bucketSSE); err != nil {
 			tmpFile.Close()
 			os.Remove(tmpFile.Name())
 			return nil, err
@@ -241,14 +253,15 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 	}
 
 	w := &SeaweedSftpFileWriter{
-		fs:          fs,
-		req:         r,
-		absPath:     absPath,
-		tmpFile:     tmpFile,
-		permissions: 0644,
-		uid:         fs.user.Uid,
-		gid:         fs.user.Gid,
-		offset:      0,
+		fs:            fs,
+		req:           r,
+		absPath:       absPath,
+		tmpFile:       tmpFile,
+		permissions:   0644,
+		uid:           fs.user.Uid,
+		gid:           fs.user.Gid,
+		offset:        0,
+		preserveSSES3: existing != nil && existing.SSEType() == filer_pb.SSEType_SSE_S3,
 	}
 	w.keepFrom = int64(filer.FileSize(existing))
 	w.prefixEnd = w.keepFrom
@@ -273,23 +286,33 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 }
 
 // createEmptyFile fails with os.ErrExist when the name is taken.
-func (fs *SftpServer) createEmptyFile(absPath, clientPath string) error {
+func (fs *SftpServer) createEmptyFile(absPath, clientPath string, sseType filer_pb.SSEType) error {
 	dir, name := util.FullPath(absPath).DirAndName()
 	now := time.Now().Unix()
+	entry := &filer_pb.Entry{
+		Name: name,
+		Attributes: &filer_pb.FuseAttributes{
+			Mtime:    now,
+			Crtime:   now,
+			FileMode: 0644,
+			Uid:      fs.user.Uid,
+			Gid:      fs.user.Gid,
+		},
+	}
+	if sseType == filer_pb.SSEType_SSE_S3 {
+		sseWriter, err := s3_sse.NewSSES3Writer()
+		if err != nil {
+			return fmt.Errorf("%w: %w", err, sftp.ErrSSHFxOpUnsupported)
+		}
+		if err := sseWriter.StampEntry(entry, nil); err != nil {
+			return err
+		}
+	}
 	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: dir,
-			Entry: &filer_pb.Entry{
-				Name: name,
-				Attributes: &filer_pb.FuseAttributes{
-					Mtime:    now,
-					Crtime:   now,
-					FileMode: 0644,
-					Uid:      fs.user.Uid,
-					Gid:      fs.user.Gid,
-				},
-			},
-			OExcl: true,
+			Entry:     entry,
+			OExcl:     true,
 		})
 	})
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
@@ -343,11 +366,27 @@ func storedSize(entry *filer_pb.Entry) int64 {
 
 // writeContent writes the first size bytes of the file's logical content to
 // dst: inline bytes, then chunks, with zeros for the gaps no chunk stores.
+// For an SSE-S3 file when -sse is enabled and configured, it decrypts the
+// plaintext via newFileReaderAt so Close can re-encrypt the edited file.
 func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
-	// Copying ciphertext into a write would store it as plain data and lose
-	// the keys' metadata, making the object unreadable through S3 as well.
 	if entry.SSEType() != filer_pb.SSEType_NONE {
-		return errEncryptedContent
+		if entry.SSEType() != filer_pb.SSEType_SSE_S3 || !fs.sseEnabled || !s3_sse.GetSSES3KeyManager().IsConfigured() {
+			return errEncryptedContent
+		}
+		if size <= 0 {
+			return nil
+		}
+		ra, err := fs.newFileReaderAt(ctx, absPath, entry)
+		if err != nil {
+			return err
+		}
+		if c, ok := ra.(io.Closer); ok {
+			defer c.Close()
+		}
+		if _, err := io.Copy(dst, io.NewSectionReader(ra, 0, size)); err != nil {
+			return fmt.Errorf("read existing content of %s: %w", absPath, err)
+		}
+		return nil
 	}
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
 		if isDroppedLocalCopy(entry) {
@@ -590,7 +629,8 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if err != nil {
 			return err
 		}
-		if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+		bucketSSE, err := fs.checkSetStat(absPath, entry, flags, attrs)
+		if err != nil {
 			return err
 		}
 		// Resized without its content, a remote-only file reads as zeros to
@@ -605,7 +645,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 			}
 			// the filer returns the path's current entry, which may have
 			// been replaced or locked since the checks above
-			if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+			if bucketSSE, err = fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
 				return err
 			}
 		}
@@ -615,7 +655,7 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		var resized bool
 		if flags.Size && !entry.IsDirectory {
 			resized = uint64(attrs.Size) != filer.FileSize(entry)
-			cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size))
+			cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size), bucketSSE)
 			if err != nil {
 				return err
 			}
@@ -632,6 +672,15 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 			}
 			filer.ResetResizedDigest(entry)
 		}
+		if flags.Size && !entry.IsDirectory && attrs.Size == 0 && bucketSSE == filer_pb.SSEType_SSE_S3 && (resized || entry.SSEType() != filer_pb.SSEType_SSE_S3) {
+			sseWriter, err := s3_sse.NewSSES3Writer()
+			if err != nil {
+				return fmt.Errorf("%w: %w", err, sftp.ErrSSHFxOpUnsupported)
+			}
+			if err := sseWriter.StampEntry(entry, nil); err != nil {
+				return err
+			}
+		}
 		err = fs.updateEntry(dir, entry, read)
 		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {
 			return err
@@ -641,15 +690,42 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 
 const setFileStatAttempts = 3
 
-func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
+func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) (filer_pb.SSEType, error) {
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
-		return err
+		return filer_pb.SSEType_NONE, err
+	}
+	if !flags.Size || entry.IsDirectory {
+		return filer_pb.SSEType_NONE, nil
+	}
+	// Fail closed on bucket default encryption before any size mutation.
+	_, bucketSSE, err := fs.checkBucketWriteEncryption(absPath)
+	if err != nil {
+		return filer_pb.SSEType_NONE, err
+	}
+	sizeChanged := uint64(attrs.Size) != entry.GetAttributes().GetFileSize() ||
+		uint64(attrs.Size) != filer.FileSize(entry) ||
+		(attrs.Size == 0 && (len(entry.Content) > 0 || len(entry.GetChunks()) > 0))
+	if !sizeChanged {
+		return bucketSSE, nil
+	}
+	if attrs.Size == 0 && bucketSSE == filer_pb.SSEType_SSE_S3 {
+		// Truncating to 0 in an AES256 bucket replaces content with a valid
+		// 0-byte SSE-S3 object, unless the object uses SSE-KMS or SSE-C.
+		if t := entry.SSEType(); t != filer_pb.SSEType_NONE && t != filer_pb.SSEType_SSE_S3 {
+			return filer_pb.SSEType_NONE, errEncryptedContent
+		}
+		return bucketSSE, nil
 	}
 	// A new size would cut the ciphertext or pad it with plain zeros.
-	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
-		return errEncryptedContent
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return filer_pb.SSEType_NONE, errEncryptedContent
 	}
-	return nil
+	// Growing or shrinking a file to non-zero size in an AES256 bucket would
+	// leave unencrypted bytes behind.
+	if bucketSSE == filer_pb.SSEType_SSE_S3 && attrs.Size > 0 {
+		return filer_pb.SSEType_NONE, errBucketEncryptionUnsupported
+	}
+	return bucketSSE, nil
 }
 
 // truncateContent cuts entry's inline content and chunks to size, as the
@@ -658,7 +734,7 @@ func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags 
 // open copies them back, and they return as data when the file grows again.
 // Like chunks, inline content past the recorded size is data to the filer,
 // so only what lies past size is cut. cut reports whether any content was.
-func (fs *SftpServer) truncateContent(absPath string, entry *filer_pb.Entry, size int64) (cut bool, err error) {
+func (fs *SftpServer) truncateContent(absPath string, entry *filer_pb.Entry, size int64, bucketSSE filer_pb.SSEType) (cut bool, err error) {
 	held := len(entry.Content) > 0 || filer.FileSize(entry) > 0
 	if int64(len(entry.Content)) > size {
 		if entry.Content = entry.Content[:size]; size == 0 {
@@ -666,7 +742,7 @@ func (fs *SftpServer) truncateContent(absPath string, entry *filer_pb.Entry, siz
 		}
 		cut = true
 	}
-	if size == 0 && held {
+	if size == 0 && held && bucketSSE == filer_pb.SSEType_NONE {
 		entry.ClearSSE()
 	}
 	if uint64(size) >= filer.FileSize(entry) || len(entry.GetChunks()) == 0 {
@@ -884,6 +960,14 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 // putFile uploads the file, then sets the owner to user and applies stats,
 // the attributes a client set while the upload buffered.
 func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User, mode os.FileMode, stats []fileStat) error {
+	bucketEntry, err := fs.bucketEntry(filepath)
+	if err != nil {
+		return err
+	}
+	return fs.putFileWithBucket(filepath, reader, user, mode, stats, bucketEntry)
+}
+
+func (fs *SftpServer) putFileWithBucket(filepath string, reader io.Reader, user *user.User, mode os.FileMode, stats []fileStat, bucketEntry *filer_pb.Entry) error {
 	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
 	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
@@ -905,9 +989,7 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 		return fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if err := fs.applyBucketDefaultRetention(filepath, req.Header); err != nil {
-		return err
-	}
+	applyBucketDefaultRetentionHeader(bucketEntry, req.Header)
 
 	// Add JWT authorization if filer signing key is configured
 	if len(fs.filerSigningKey) > 0 {
@@ -986,27 +1068,19 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 // applyBucketDefaultRetention gives a new object its bucket's default Object
 // Lock retention, as an S3 PutObject would.
 func (fs *SftpServer) applyBucketDefaultRetention(absPath string, header http.Header) error {
-	if fs.bucketsDir == "" {
-		return nil
-	}
-	root := strings.TrimSuffix(path.Clean("/"+fs.bucketsDir), "/")
-	rel, inBuckets := strings.CutPrefix(absPath, root+"/")
-	bucket, _, isObject := strings.Cut(rel, "/")
-	if !inBuckets || !isObject || bucket == "" {
-		return nil
-	}
-	bucketEntry, err := fs.getEntry(root + "/" + bucket)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	bucketEntry, err := fs.bucketEntry(absPath)
 	if err != nil {
-		return fmt.Errorf("read bucket %s: %w", bucket, err)
+		return err
 	}
+	applyBucketDefaultRetentionHeader(bucketEntry, header)
+	return nil
+}
+
+func applyBucketDefaultRetentionHeader(bucketEntry *filer_pb.Entry, header http.Header) {
 	if mode, retainUntil, ok := s3_objectlock.DefaultRetention(bucketEntry, time.Now()); ok {
 		header.Set(s3_constants.ExtObjectLockModeKey, mode)
 		header.Set(s3_constants.ExtRetentionUntilDateKey, strconv.FormatInt(retainUntil.Unix(), 10))
 	}
-	return nil
 }
 
 // ==================== Common Arguments Helpers ====================

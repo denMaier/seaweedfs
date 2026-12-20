@@ -51,12 +51,10 @@ func (dl *downloads) hashTurn(ctx context.Context, username string) (release fun
 
 // errEncryptedContent refuses the content of an object S3 stored with
 // server-side encryption, as the filer would hand out ciphertext. With -sse,
-// SFTP decrypts SSE-S3 objects for reads; SSE-KMS and SSE-C objects stay
+// SFTP decrypts SSE-S3 objects for reads and partial edits and encrypts writes
+// into AES256 default-encrypted buckets; SSE-KMS and SSE-C objects stay
 // refused. A mount refuses these reads too; its -sseS3Read option borrows
-// one set of S3 credentials, which SFTP's many accounts don't have. SFTP also
-// refuses writes that start from the stored bytes, and size changes, even
-// with -sse: it does not write encrypted objects yet, so either would store
-// the plaintext in place of the encrypted object.
+// one set of S3 credentials, which SFTP's many accounts don't have.
 var errEncryptedContent = fmt.Errorf("S3 server-side encrypted object: only S3 can access its content: %w", sftp.ErrSSHFxOpUnsupported)
 
 // checkReadable refuses to read an encrypted object, except an SSE-S3 one

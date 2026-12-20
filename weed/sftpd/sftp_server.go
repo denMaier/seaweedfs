@@ -34,10 +34,16 @@ type SftpServer struct {
 
 	downloads *downloads // shared by all sessions
 
-	// sseEnabled serves the plaintext of SSE-S3 objects (-sse). It, not
-	// whether a KEK is loaded, decides: S3 in the same process may have
-	// loaded one that this gateway was not given.
+	// sseEnabled enables SSE-S3 reads and encrypting writes into AES256
+	// default-encrypted buckets (-sse). It, not whether a KEK is loaded,
+	// decides: S3 in the same process may have loaded one that this gateway
+	// was not given.
 	sseEnabled bool
+	cipher     bool // filer -encryptVolumeData
+	maxMB      int  // filer chunk split size in MiB (default 4)
+	// chunkSizeBytes overrides maxMB in tests to exercise multi-chunk uploads
+	// with small payloads.
+	chunkSizeBytes int
 
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter

@@ -18,10 +18,34 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// BucketEntry returns a bucket directory entry configured with default
+// encryption algorithm (e.g. "AES256" or "aws:kms"), or no default encryption
+// when algorithm is "".
+func BucketEntry(t testing.TB, name, algorithm string) *filer_pb.Entry {
+	t.Helper()
+	var content []byte
+	if algorithm != "" {
+		var err error
+		content, err = proto.Marshal(&s3_pb.BucketMetadata{
+			Encryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: algorithm},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &filer_pb.Entry{
+		Name:        name,
+		IsDirectory: true,
+		Content:     content,
+		Attributes:  &filer_pb.FuseAttributes{FileMode: 0o40755},
+	}
+}
 
 // UseKEK gives the global SSE-S3 key manager a random KEK until t ends.
 func UseKEK(t testing.TB) {
@@ -51,18 +75,62 @@ type Volume struct {
 	Server *httptest.Server
 }
 
-// NewVolume starts a volume server that lives until t ends.
+// NewVolume starts a volume server that lives until t ends, serving GET (with
+// Range), POST/PUT chunk uploads (multipart or raw), and DELETE.
 func NewVolume(t testing.TB) *Volume {
 	v := &Volume{t: t, chunks: map[string][]byte{}}
 	v.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		v.mu.Lock()
-		data, ok := v.chunks[strings.TrimPrefix(r.URL.Path, "/")]
-		v.mu.Unlock()
-		if !ok {
-			http.NotFound(w, r)
-			return
+		fid := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			v.mu.Lock()
+			data, ok := v.chunks[fid]
+			v.mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		case http.MethodPost, http.MethodPut:
+			var payload []byte
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+				mr, err := r.MultipartReader()
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				part, err := mr.NextPart()
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				payload, err = io.ReadAll(part)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			} else {
+				var err error
+				payload, err = io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			}
+			v.mu.Lock()
+			v.chunks[fid] = payload
+			v.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"size":%d}`, len(payload))
+		case http.MethodDelete:
+			v.mu.Lock()
+			delete(v.chunks, fid)
+			v.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
-		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 	}))
 	t.Cleanup(v.Server.Close)
 	return v

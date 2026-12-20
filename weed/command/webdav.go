@@ -61,7 +61,7 @@ func init() {
 	webDavStandaloneOptions.maxMB = cmdWebDav.Flag.Int("maxMB", 4, "split files larger than the limit")
 	webDavStandaloneOptions.filerRootPath = cmdWebDav.Flag.String("filer.path", "/", "use this remote path from filer server")
 	webDavStandaloneOptions.idleTimeout = cmdWebDav.Flag.Int("idleTimeout", 10, "connection idle seconds")
-	webDavStandaloneOptions.sse = cmdWebDav.Flag.Bool("sse", false, "serve the plaintext of objects S3 stored with SSE-S3; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects, and COPY of encrypted objects, stay refused")
+	webDavStandaloneOptions.sse = cmdWebDav.Flag.Bool("sse", false, "enable SSE-S3 reads, writes into AES256 default-encrypted buckets, and COPY; needs s3.sse.kek or s3.sse.key in security.toml (not the filer's /etc/s3/sse_kek). SSE-KMS and SSE-C objects and SSE-KMS default buckets stay refused")
 }
 
 var cmdWebDav = &Command{
@@ -128,6 +128,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	var cipher bool
 	var digest string
+	var bucketsPath string
 	// connect to filer
 	for {
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
@@ -137,6 +138,7 @@ func (wo *WebDavOption) startWebDav() bool {
 			}
 			cipher = resp.Cipher
 			digest = resp.Digest
+			bucketsPath = resp.DirBuckets
 			return nil
 		})
 		if err != nil {
@@ -148,10 +150,14 @@ func (wo *WebDavOption) startWebDav() bool {
 		}
 	}
 	adoptFilerDigest(*wo.filer, digest)
+	if bucketsPath == "" {
+		bucketsPath = "/buckets"
+	}
 
 	ws, webdavServer_err := weed_server.NewWebDavServer(&weed_server.WebDavOption{
 		Filer:          filerAddress,
 		FilerRootPath:  *wo.filerRootPath,
+		BucketsPath:    bucketsPath,
 		GrpcDialOption: grpcDialOption,
 		Collection:     *wo.collection,
 		Replication:    *wo.replication,
